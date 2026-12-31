@@ -1,0 +1,1301 @@
+#pragma once
+
+// The Vulkan backend: renders the command processor's draws, clears and
+// copies, and presents the TV scan buffer in the window.
+//
+// Synchronous with the command processor: work is recorded into one
+// command buffer and submitted, and waited for, before the command
+// processor retires a submission or completes a frame. Everything the
+// guest can observe therefore happens after the GPU work it depends on,
+// and guest memory the GPU reads in place (vertex and uniform buffers)
+// cannot change underneath it.
+//
+// Surfaces: render targets and depth buffers live on the GPU, keyed by
+// address, format and size; textures are images created from guest memory
+// (detiled) or copied from a render target at the same address when the
+// GPU wrote it last.
+//
+// Upscaling (display.ini's resolution or TTT2_SCALE, else enough to cover
+// the display): targets the size of the screen and its halvings get images
+// `scale_` times larger, 1, 1.5, 2, 3 or 4; everything else (shadow maps,
+// the GPU's texture-compression targets, the GamePad screen) keeps the
+// title's size. Passes into upscaled targets scale the viewport and
+// scissor, shaders see the title's pixel coordinates, and textures copied
+// from upscaled targets stay upscaled (shaders scale their texel
+// coordinates and sizes). At 1.5 a title pixel covers one or two image
+// pixels: sizes round up (scaled()), and edges take the image pixels whose
+// centres fall inside them.
+//
+// The picture's shape (display.ini's `picture`): on a screen that is not
+// 16:9 the screen-sized targets are also wider (or higher) than 16:9, by
+// axis: `screen_scale_` x and y (Scale), the scene drawn with the title's
+// camera widened (title/wide_view.cpp), and the 2D layer (the HUD, menus:
+// Lumen's draws into the TV image) kept in the 16:9 box in its middle
+// (Renderer::box_, draw.cpp). On a 16:9 screen, or with `picture = 16:9`,
+// x = y = scale_: everything as before.
+
+#include "gpu/vulkan/keep_speed.h"
+#include "gpu/vulkan/steady.h"
+#include "gpu/vulkan/picture_scale.h"
+#include "gpu/backend.h"
+#include "gpu/overlay.h"
+#include "gpu/fps_counter.h"
+#include "gpu/screen_cover.h"
+#include "host/touch_screen.h"
+#include "gpu/vulkan/context.h"
+#include "gpu/vulkan/formats.h"
+#include "gpu/vulkan/jobs.h"
+#include "gpu/vulkan/leave_out.h"
+#include "gpu/vulkan/mirror.h"
+#include "latte/program.h"
+#include "latte/shader_abi.h"
+#include "latte/translate.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <memory>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+struct shaderc_compiler;
+
+namespace cafe::gpu::vk {
+
+// A size in the title's pixels in image pixels at `scale`, rounded up (at
+// 1.5 an odd size gives half a pixel: a texture copied from a target of a
+// dynamic width can have one), and an image's size in the title's pixels,
+// rounded down. Both are exact at the whole scales.
+inline uint32_t scaled(uint32_t n, float scale) {
+    return static_cast<uint32_t>(std::ceil(static_cast<double>(n) * scale));
+}
+inline uint32_t unscaled(uint32_t pixels, float scale) {
+    return static_cast<uint32_t>(std::floor(static_cast<double>(pixels) / scale));
+}
+
+// An image's size over the title's, by axis (both 1: the title's size).
+struct Scale {
+    float x = 1, y = 1;
+    bool operator==(const Scale&) const = default;
+    bool upscaled() const { return x != 1 || y != 1; }
+};
+
+struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE; // all levels and layers, identity swizzle
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    uint32_t width = 0, height = 0, layers = 1, levels = 1;
+    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+};
+
+// A color or depth buffer the GPU renders into.
+struct Target {
+    uint32_t address = 0;   // of the level/slice rendered to, swizzle removed
+    uint32_t format = 0;    // GX2 surface format
+    uint32_t pitch = 0;     // elements
+    uint32_t height = 0;    // aligned rows
+    uint32_t tile_mode = 0;
+    uint32_t base_reg = 0;  // its address register (address >> 8, the bank/pipe swizzle included)
+    bool depth = false;
+    Scale scale;            // image size over the title's size
+    bool write_back = false; // copied to guest memory after the GPU writes it (see Renderer::retired)
+    uint32_t write_back_bytes = 0; // its size if it could be (gpu::cpu_read_targets), else 0
+    bool write_back_queued = false;
+    Image image;
+    uint64_t written = 0;   // event stamp of the last GPU write
+    uint64_t overwritten = 0; // event stamp of the last CPU write to its memory
+    uint32_t end = 0;       // first byte past its memory
+    // Interpolation: targets read in a frame before it writes them carry
+    // content between frames; replays start from their content at the
+    // start of the frame, and the next frame gets the real frame's.
+    uint64_t written_frame = 0; // frame_number_ of the last write by a real frame
+    bool carried = false;       // read before written in this frame
+    bool start_copied = false;  // start_copy holds this frame's start
+    bool rewrites = false;      // was rewritten after being carried before: copy its start
+    Image start_copy, end_copy;
+    // Views of it for the textures that show it (Renderer::view_target), by
+    // their component selects.
+    std::vector<std::pair<uint32_t, VkImageView>> views;
+    // Aspects cleared but not yet in the image: the next pass into it
+    // begins with the clear, anything else does it first (do_clear).
+    VkImageAspectFlags clear_aspect = 0;
+    VkClearColorValue clear_color{};
+    VkClearDepthStencilValue clear_depth{};
+    Image view_copy; // its content before the view window's replay, put back after it
+    // Its last use (rendered into, copied, found for a texture): the title
+    // frame and the submission recording it (Renderer::evict_unused).
+    uint64_t used_frame = 0, used_value = 0;
+    // The last title frame a draw rendered into it, and whether the frame
+    // before that one did too: what is drawn anew every frame heals by
+    // itself after a draw was left out (Renderer::draw, shaders compiled
+    // in the background).
+    uint64_t drawn_frame = UINT64_MAX - 1;
+    bool redrawn = false;
+    // (CATONIX) Frames in a row in which something was drawn, cleared or copied into it, up to the last that did
+    // (`touched_frame`), and a spared frame's: the clears it left out, in case a draw of it is needed after all, and
+    // whether one was (Renderer::spare).
+    uint64_t touched_frame = UINT64_MAX - 1, kept_frame = UINT64_MAX - 1, left_clear_frame = UINT64_MAX - 1;
+    uint32_t steady = 0;
+    uint64_t switched_frame = UINT64_MAX - 1; // the title went on in it from one of another width at the same place
+    uint8_t kept_why = 0;                     // (Renderer::Kept) why it was kept in `kept_frame`
+    VkImageAspectFlags left_clear = 0;
+    VkClearColorValue left_color{};
+    VkClearDepthStencilValue left_depth{};
+};
+
+struct Texture {
+    std::array<uint32_t, 7> words{}; // the resource, key
+    Image image;
+    VkImageView view = VK_NULL_HANDLE; // with the resource's component selects
+    uint32_t memory[2][2] = {}; // guest ranges [begin, end): base levels, mip levels
+    // Where its levels are, as render targets holding them are found (the
+    // swizzle bits of macro-tiled ones cleared); from the resource words,
+    // whose surface layout costs too much to work out at every draw.
+    std::array<uint32_t, 14> level_address{};
+    uint64_t loaded = 0;     // event stamp the contents correspond to
+    uint64_t hash = 0;       // of the guest data last loaded
+    bool dirty = true;       // the CPU wrote its memory since it was loaded
+    const Target* source = nullptr; // render target the contents came from
+    // The render target sampled itself in place of `image`, which keeps
+    // what it held (set at every use, Renderer::view_target).
+    const Target* viewed = nullptr;
+    VkImageView target_view = VK_NULL_HANDLE;
+    Scale scale;            // image size over the resource's size (copied from upscaled targets)
+    // A replacement (gpu/replacements.h) matched the contents: its index,
+    // the generation of replacement contents loaded, whether the image is
+    // RGBA8 for them.
+    int replacement = -1;
+    uint64_t replacement_generation = 0;
+    bool rgba = false;
+    // Whether its picture has a dark border all round (Renderer::dark_border),
+    // for the contents of hash `border_of` (0: not worked out).
+    uint64_t border_of = 0;
+    bool dark_border = false;
+    uint64_t used_frame = 0, used_value = 0; // last bound: the title frame, the submission recording it
+    // TTT2_GPU_AB with BC textures decoded: the contents decoded as well, for
+    // the frames rendered with them (`image` keeps the device's BC format).
+    Image decoded;
+    VkImageView decoded_view = VK_NULL_HANDLE;
+};
+
+// With shaders compiled in the background, `job` is what is still making
+// the module (or the pipeline): the gpu thread drops it once it has seen
+// the job done, and only then reads the handle. No job and no handle:
+// it failed.
+struct ShaderModule {
+    VkShaderModule module = VK_NULL_HANDLE;
+    latte::TranslatedShader info;
+    bool cached = false; // its SPIR-V came from the disk cache
+    uint64_t glsl_hash = 0; // of its GLSL: the name of its SPIR-V in the disk cache
+    mutable JobPool::Ref job;
+    uint64_t record_key = 0; // its key in the shaders' record (draw.cpp): the shader's it was made for
+};
+
+struct Pipeline {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    const ShaderModule* vs = nullptr;
+    const ShaderModule* ps = nullptr;
+    mutable JobPool::Ref job;
+    std::atomic<bool> refused{false}; // (CATONIX) by the driver, its other ways not yet begun (other_ways.h)
+    bool asked_again = false;         // they were: its draws are left out while `job` is on
+};
+
+class Renderer final : public Backend {
+public:
+    Renderer();
+    ~Renderer() override;
+    const char* name() const override { return "Vulkan"; }
+    void draw(const Registers& regs, const Draw& draw) override;
+    void clear_color(const Registers& regs, const gx2::ColorBuffer& buffer, const float rgba[4]) override;
+    void clear_depth_stencil(const Registers& regs, const gx2::DepthBuffer& buffer, uint32_t flags, float depth,
+                             uint32_t stencil) override;
+    void copy_surface(const gx2::Surface& src, uint32_t src_level, uint32_t src_slice, const gx2::Surface& dst,
+                      uint32_t dst_level, uint32_t dst_slice) override;
+    void resolve_color(const gx2::ColorBuffer& src, const gx2::Surface& dst, uint32_t dst_level,
+                       uint32_t dst_slice) override;
+    void expand_depth(const gx2::DepthBuffer&) override {}
+    void convert_depth(const gx2::DepthBuffer& src, const gx2::Surface& dst, uint32_t dst_level,
+                       uint32_t dst_slice) override;
+    void copy_to_scan_buffer(const gx2::ColorBuffer& buffer, uint32_t scan_target) override;
+    void swap() override;
+    void invalidate(uint32_t address, uint32_t size, uint32_t coherency_flags) override;
+    void cpu_wrote(uint32_t address, uint32_t size) override;
+    void cpu_flushed(uint32_t address, uint32_t size) override;
+    void sync() override;
+    uint64_t flush() override;
+    void wait_for(uint64_t value) override;
+    uint32_t frames_per_frame() const override { return frames_per_frame_; }
+    bool want_replays() override;
+    bool logs_frames() override;
+    bool want_view_replay() override;
+    void begin_replay(uint32_t n) override;
+    void end_replay() override;
+    void frame_shown() override;
+    bool bench_next() override;
+    void retired(uint64_t value) override;
+
+private:
+    // ----------------------------------------------------- commands (renderer.cpp)
+    VkCommandBuffer cmd();
+    // Ends the command buffer being recorded and submits it; returns the
+    // timeline value that signals its completion. With `wait`, waits for
+    // every submission so far.
+    uint64_t submit(bool wait);
+    void wait_value(uint64_t value);
+    void barrier();
+    uint8_t* upload(VkDeviceSize size, VkDeviceSize alignment, VkDeviceSize& offset);
+    // `shared`: used by the presentation queue too (concurrent sharing).
+    Image create_image(VkFormat format, VkImageAspectFlags aspect, uint32_t width, uint32_t height, uint32_t layers,
+                       uint32_t levels, VkImageUsageFlags usage, VkImageViewType view_type, bool shared = false);
+    void destroy_image(Image& image);
+    void end_rendering();
+    uint64_t stamp() { return ++events_; }
+
+    // Descriptors of a draw or dispatch: pushed (VK_KHR_push_descriptor), or
+    // without it written into a set of their own from pools (`pools`: the
+    // command buffer being recorded's, reset once the GPU finished it).
+    struct DescriptorPools {
+        std::vector<VkDescriptorPool> pools;
+        size_t current = 0; // the pool sets come from (those before it are full)
+    };
+    // (sets: a set although the device pushes, for TTT2_GPU_AB's "sets" frames.)
+    void bind_descriptors(VkCommandBuffer c, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t count,
+                          const VkWriteDescriptorSet* writes, DescriptorPools* pools = nullptr, bool sets = false);
+    void reset_descriptor_pools(DescriptorPools& pools);
+    // Set layouts are made for pushing when the device can; without that
+    // the set layout of each pipeline layout is noted, for its sets.
+    VkDescriptorSetLayoutCreateFlags set_layout_flags() const {
+        return ctx_.push_descriptors ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
+    }
+    void note_set_layout(VkPipelineLayout layout, VkDescriptorSetLayout set, bool sets = false);
+    // TTT2_GPU_AB (bench.cpp): draws of the frame rendered again with
+    // descriptor sets though the device pushes them (pipelines of their own),
+    // or with the BC textures our shader decoded.
+    bool draw_sets_ = false, draw_decoded_ = false, draw_fresh_ = false;
+    std::mutex set_layouts_mutex_;
+    std::unordered_map<VkPipelineLayout, VkDescriptorSetLayout> set_layouts_;
+    DescriptorPools present_descriptors_; // the presentation thread's (present_cmd_)
+
+    // ------------------------------------------------- targets (targets.cpp)
+    Target* color_target(uint32_t base_reg, uint32_t size_reg, uint32_t info_reg);
+    Target* color_target(const gx2::ColorBuffer& buffer);
+    Target* depth_target(uint32_t base_reg, uint32_t size_reg, uint32_t info_reg);
+    Target* depth_target(const gx2::DepthBuffer& buffer);
+    Target* find_target(uint32_t address, uint32_t format, bool depth);
+    // Copies the top-left width x height (in the title's pixels) of a target
+    // into `dst` (an image `dst_scale` times the title's size); filtered
+    // when the scales differ.
+    void copy_target_region(const Target& src, const Image& dst, Scale dst_scale, uint32_t dst_layer,
+                            uint32_t width, uint32_t height);
+    bool upscaled_size(uint32_t width, uint32_t height) const;
+    uint32_t image_rows(uint32_t height, Scale scale) const;
+    // A clear is kept with its target until something uses the image: a
+    // pass into it begins with the clear (free on a tile-based GPU, which
+    // else fills its tiles from an image just cleared); before anything
+    // else the image is cleared.
+    void do_clear(const Target& t);
+    // A target the next commands change: the TV or GamePad image still in
+    // it is kept first.
+    void change_target(const Target& t) {
+        if (scan_source_[0].target == &t || scan_source_[1].target == &t) release_scan(t);
+    }
+    // Write-back: on the console the GPU renders into guest memory, and the
+    // title reads some targets with the CPU (the exposure of some stages:
+    // the scene's average colour, rendered to one element of a 64x64
+    // target and read two frames later). Small targets at the title's size
+    // are copied to staging memory at the end of each submission that
+    // wrote them and tiled into guest memory once it finished (retired);
+    // larger ones too while the title says it reads them
+    // (gpu::cpu_read_targets: the paint mode's 256 x 256 tiles).
+    static constexpr uint64_t kWriteBackBytes = 64u << 10;
+    void queue_write_back(Target* t);
+    void copy_write_backs();
+    struct WriteBack {
+        uint64_t value;     // submission that copies it to staging
+        uint32_t staging;   // index in write_back_staging_
+        uint32_t address, base_reg, tile_mode, bpp, pitch, height;
+    };
+    std::vector<Target*> write_back_targets_; // written since the last submission
+    std::mutex write_back_mutex_;             // the members below: the retirement thread uses them too
+    std::deque<WriteBack> write_backs_;
+    std::vector<Buffer> write_back_staging_;
+    std::vector<uint32_t> write_back_free_;
+
+    // ----------------------------------------------- textures (textures.cpp)
+    Texture* texture(const uint32_t words[7]);
+    void create_texture_image(Texture& t, Scale scale);
+    void load_texture(Texture& t);
+    void mark_textures_dirty(uint32_t address, uint64_t end);
+    bool load_texture_from_targets(Texture& t);
+    // Shows a render target as the texture itself, without a copy of it:
+    // when the texture is its one level, at its size and in its format, and
+    // the draw does not render into it.
+    bool view_target(Texture& t, Target& src, uint32_t width, uint32_t height, const uint32_t sel[4]);
+    std::array<const Target*, 9> attached_{}; // what the draw being recorded renders into
+    void copy_depth_to_texture(const Target& src, Texture& t, uint32_t width, uint32_t height);
+    VkSampler sampler(const uint32_t words[3], const float border[4], bool compare);
+    // BC1-5 without the device's support (ctx_.bc_textures false): textures
+    // in an uncompressed format, their blocks decoded on upload by a compute
+    // shader (decode_blocks: `rows` rows of `blocks_x` blocks at device
+    // address `src`, texels at `dst` in rows of blocks_x * 4).
+    bool decode_bc_ = false;
+    bool ab_bc_ = false; // TTT2_GPU_AB: both, the decoded ones for its "bc" frames
+    void decode_blocks(VkDeviceAddress src, VkDeviceAddress dst, uint32_t blocks_x, uint32_t rows, VkFormat bc);
+    VkPipelineLayout bc_layout_ = VK_NULL_HANDLE;
+    VkPipeline bc_pipeline_ = VK_NULL_HANDLE;
+    // Stream-out without vertexPipelineStoresAndAtomics (Context::vertex_stores
+    // false; stream_out.cpp): a draw's stream-out written by `cs`, its vertex
+    // shader translated as a compute shader, with the draw's descriptors
+    // (those of the vertex stage are taken), for `count` vertices (by the
+    // 32-bit indices at device address `indices`, if not 0) and `instances`.
+    void stream_out_dispatch(const ShaderModule* cs, uint32_t write_count, const VkWriteDescriptorSet* writes,
+                             VkDeviceAddress indices, uint32_t count, uint32_t instances);
+    // TTT2_GPU_AB's "so" frames: what a stream-out draw is to write (buffers
+    // `mask`, `vertices` of `strides` bytes) filled with ones first, so that
+    // what it leaves out shows (NaN for a float).
+    void poison_stream_out(const latte::abi::DrawConstants& dc, uint8_t mask, const uint16_t* strides, uint32_t vertices);
+    // TTT2_GPU_AB's "so-check" frames (TTT2_SHADOWS=0, vertex shaders
+    // that store): each stream-out draw's output made by compute as well,
+    // into the upload ring, and what the draw's vertex shader wrote copied
+    // next to it; compared word by word once the frame is done
+    // (stream_out_check_report). (Against the frame's own output it would
+    // not do: a replay reads the title's data as it is by then, and the
+    // title has moved on: fighters 0.2 units further.)
+    struct SoCheck {
+        uint32_t guest = 0, bytes = 0, stride = 0, draw = 0;
+        VkDeviceSize computed = 0, left = 0; // in the upload ring
+        uint64_t turns = 0;                  // the ring's turns when they were taken
+        bool copied = false;
+    };
+    std::vector<SoCheck> so_checks_;
+    void stream_out_check(const ShaderModule* cs, const latte::abi::DrawConstants& dc, uint8_t mask, const uint16_t* strides,
+                          uint32_t vertices, uint32_t write_count, const VkWriteDescriptorSet* writes,
+                          VkDeviceAddress indices, uint32_t count, uint32_t instances);
+    void stream_out_check_copy();
+    void stream_out_check_report();
+    std::unordered_map<uint64_t, VkPipelineLayout> so_layouts_;
+    std::unordered_map<const ShaderModule*, VkPipeline> so_pipelines_[2]; // [with descriptor sets]
+    VkPipelineLayout fill_layout_ = VK_NULL_HANDLE;
+    VkPipeline fill_pipeline_ = VK_NULL_HANDLE;
+    Buffer depth_staging_; // video memory for depth -> texture copies
+    // A 1x1 2D image of zeros, for texture slots with nothing bound.
+    const Image& null_texture();
+    Image null_texture_;
+    // Targets and textures the title stopped using. Each match loads its
+    // fighters, stage and effects at other addresses, and each new address
+    // made new images that stayed: video memory and the scans of every
+    // target (find_target, cpu_wrote; thousands a frame) grew all session.
+    // Every 60 title frames (swap), textures not bound for kUnusedFrames
+    // and targets not used for as long whose memory holds newer data are
+    // freed once the GPU finished with them; a texture bound again is made
+    // again. TTT2_EVICT=0 keeps everything.
+    static constexpr uint64_t kUnusedFrames = 1800; // 30 s
+    template <typename T>
+    void note_used(T& x) {
+        x.used_frame = frame_number_;
+        x.used_value = submitted_ + 1; // (the command buffer being recorded)
+    }
+    void evict_unused();
+    void drop_target(Target* t);
+    bool evict_ = true;
+    uint64_t evicted_targets_ = 0, evicted_textures_ = 0; // (statistics)
+
+    // ---------------------------------------------------- draws (draw.cpp)
+    const ShaderModule* shader(latte::Stage stage, uint32_t address, uint32_t size, uint32_t fetch_address,
+                               uint32_t fetch_size, const latte::ShaderEnvironment& env);
+    const latte::Program* program(uint32_t address, uint32_t size, uint64_t& hash);
+    // A draw of a polygon the title registered as still (gpu/still_draws.h): its pass's last-frame slot reads this frame's.
+    bool keep_still(const Registers& regs, const Draw& d, latte::abi::DrawConstants& dc, uint32_t* vb_address);
+    bool left_out(const Registers& regs);
+    // A polygon that casts no shadow, in a pass that makes a shadow map (gpu/shadowless_draws.h).
+    bool casts_no_shadow(const Draw& d, const Target* depth, uint32_t colours);
+    std::vector<uint64_t> line_passes_; // the kinds of passes such a polygon was met in, each told once
+    VkPipelineLayout pipeline_layout(uint32_t vs_textures, uint32_t ps_textures, bool vs_registers, bool ps_registers,
+                                     uint32_t vs_blocks, uint32_t ps_blocks);
+    // Bytes at a device address in a buffer a draw can bind them from
+    // (guest memory, a frame record's copies, the upload ring), with what
+    // the CPU sees of them.
+    struct DeviceBytes {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        const uint8_t* host = nullptr;
+    };
+    bool locate_bytes(VkDeviceAddress address, VkDeviceSize size, DeviceBytes& out) const;
+    const Pipeline* pipeline(const Registers& regs, const ShaderModule* vs, const ShaderModule* ps,
+                             const VkFormat* colors, uint32_t color_count, VkFormat depth, uint32_t topology_class);
+    latte::abi::Buffer buffer_descriptor(uint32_t address, uint32_t size, uint32_t stride) const;
+    uint8_t fighter_look(const Registers& regs, const ShaderModule* vs, uint32_t draw_index, uint32_t& look);
+    // This frame's draws with a look by their first two vertex buffers (high, low word): the look.
+    std::unordered_map<uint64_t, uint32_t> look_vertices_;
+
+    // -------------------------------------- video-memory copies (shadows.cpp)
+    // Guest memory is system memory, which a discrete GPU reads over the bus
+    // (uncached on some), 4 bytes at a time. What it reads most is kept in
+    // video memory too: stream-out output (skinned fighters), written there
+    // and copied back to guest memory, and the constants of the stream-out
+    // draws that write it (bone palettes), copied at the draw.
+public: // (shadows.cpp's helpers use it)
+    struct StreamShadow {
+        uint32_t begin = 0, end = 0; // guest range: the lowest buffer base seen .. the buffer's end
+        Buffer buffer;               // video memory, end - begin bytes
+        uint64_t used_frame = 0;     // last frame a draw wrote or read it
+        // Ranges stream-out wrote here (disjoint, by start): with the frame
+        // and the time of the command buffer that wrote them.
+        struct Span {
+            uint32_t end;
+            uint64_t frame;
+            double time;
+        };
+        std::map<uint32_t, Span> written;
+    };
+
+private:
+    // A draw's stream-out writes: into video memory (noted and copied back
+    // once recorded), and into guest memory, which forget what video memory
+    // holds there.
+    struct StreamWrites {
+        struct Write {
+            StreamShadow* shadow;
+            uint32_t index, begin, end;   // buffer, guest range
+            latte::abi::Buffer guest;     // the descriptor writing guest memory instead
+        };
+        Write video[4];
+        uint32_t video_count = 0;
+        uint32_t guest[4][2];
+        uint32_t guest_count = 0;
+    };
+    // Guest ranges a draw reads or writes in place, for the copies back
+    // before it that have yet to finish.
+    struct GuestRanges {
+        uint32_t range[96][2]; // (vertex buffers, both stages' blocks and buffers: 80 at most)
+        uint32_t count = 0;
+        bool overflow = false; // (then taken to touch everything)
+        void add(uint32_t begin, uint64_t end) {
+            if (end <= begin) return;
+            if (count == 96) {
+                overflow = true;
+                return;
+            }
+            range[count][0] = begin;
+            range[count++][1] = static_cast<uint32_t>(std::min<uint64_t>(end, UINT32_MAX));
+        }
+    };
+    void init_shadows();
+    void stream_out_target(uint32_t index, uint32_t base, uint32_t offset, uint32_t size, uint32_t stride,
+                           bool complete, uint32_t vertices, latte::abi::Buffer& so, StreamWrites& writes);
+    void note_stream_writes(const StreamWrites& writes);
+    void redirect_vertex_buffers(const ShaderModule* vs, latte::abi::DrawConstants& dc, const uint32_t* vb_address,
+                                 uint32_t first, uint32_t last, bool stream_out_draw, GuestRanges& reads);
+    void video_constants(const Registers& regs, const ShaderModule* vs, latte::abi::DrawConstants& dc);
+    int copies_back_pending(const GuestRanges& ranges, const StreamWrites& writes) const;
+    void forget_written(uint32_t address, uint64_t end);
+    void copy_back();
+    void update_shadows();
+    void check_shadows();
+    void print_shadow_statistics(uint64_t frames);
+    bool touches_shadow(uint32_t begin, uint64_t end) const;
+    bool shadows_on_ = false;        // stream-out output in video memory
+    bool video_constants_on_ = false; // and the constants of the draws writing it
+    int shadow_check_ = 0;           // TTT2_SHADOW_CHECK: 1 copies against guest memory, 2 both paths drawn
+    std::vector<std::unique_ptr<StreamShadow>> shadows_;
+    struct StreamBuffer {
+        uint32_t begin, end;       // the lowest base seen, the end
+        uint64_t first, last;      // frames it was seen in: the first of a run without long gaps, the last
+        uint64_t retry;            // no copy before this frame (there was no video memory for it)
+    };
+    std::vector<StreamBuffer> stream_buffers_; // stream-out buffers of 1 MiB or more seen (shadow candidates)
+    struct StreamOutRange {
+        uint32_t begin, end;
+        uint64_t value; // the submission writing it
+    };
+    std::vector<StreamOutRange> stream_out_in_place_; // stream-out written in guest memory, not yet finished
+    struct CopyBack {
+        StreamShadow* shadow;
+        uint32_t begin, end;
+    };
+    std::vector<CopyBack> copy_backs_; // written since the last barrier, copied back at the next
+    std::vector<CopyBack> unsynced_;   // copied back since the last barrier (still running)
+    double recording_time_ = 0;        // when the command buffer being recorded began
+    UploadRing video_ring_;            // video memory the CPU writes (constants)
+    uint64_t video_chunk_value_[UploadRing::kChunks] = {};
+    uint32_t video_chunks_touched_ = 0;
+    uint32_t draw_video_chunks_ = 0;   // the draw being built's copies
+    Buffer check_staging_;
+    struct ShadowStats {
+        uint64_t written = 0, copied = 0, hits = 0, old = 0, partial = 0, unpredictable = 0;
+        uint64_t constants = 0, blocks = 0, in_place = 0, vertex_bytes = 0, flushes = 0;
+        uint64_t checked = 0, checked_bytes = 0, differ = 0;
+    } shadow_stats_;
+    uint64_t check_logged_ = 0;
+
+    // ----------------------------- copied guest memory (mirrored.cpp, mirror.h)
+    // (CATONIX) Where the GPU shares no guest memory (Context::copied_memory;
+    // else mirror_ is null and nothing of this runs).
+    struct MirrorHost;
+    struct MirrorHostDeleter {
+        void operator()(MirrorHost* host) const;
+    };
+    // A draw's stream-out buffer: the title's whole buffer, what a vertex
+    // writes of it, and (once resolved) what the draw writes where.
+    struct MirrorStreamOut {
+        uint32_t buffer_begin = 0;
+        uint64_t buffer_end = 0;
+        uint32_t stride = 0;
+        bool used = false, complete = false;
+    };
+    struct MirrorWrites {
+        struct Write {
+            const GuestMirror::Region* region;
+            uint32_t begin;
+            uint64_t end;
+        };
+        Write write[4];
+        uint32_t count = 0;
+    };
+    void init_mirror();
+    bool locate_copy(VkDeviceAddress address, VkDeviceSize size, DeviceBytes& out) const;
+    bool ring_copy(uint32_t address, uint32_t bytes, uint64_t& device);
+    void resolve_copies(const ShaderModule* vs, const ShaderModule* ps, latte::abi::DrawConstants& dc, uint32_t first,
+                        uint32_t last, const MirrorStreamOut (&so)[4], MirrorWrites& writes);
+    void note_mirror_writes(const MirrorWrites& writes);
+    void copy_written_back();
+    void bring_back(uint64_t value);
+    void update_mirror();
+    void print_mirror_statistics(uint64_t frames);
+    std::unique_ptr<MirrorHost, MirrorHostDeleter> mirror_host_;
+    std::unique_ptr<GuestMirror> mirror_;
+    struct RingCopy {
+        VkDeviceSize offset;
+        uint64_t turn; // ring_turns_ of its chunk when it was made
+    };
+    std::unordered_map<uint64_t, RingCopy> ring_copies_; // by address and size, of submission ring_copies_value_
+    uint64_t ring_copies_value_ = 0;
+    struct MirrorBack { // stream-out of submission `value` on its way back, in a staging buffer
+        struct Range {
+            uint32_t region, begin, end;
+            uint64_t offset;
+        };
+        uint64_t value = 0;
+        uint32_t staging = 0;
+        std::vector<Range> ranges;
+    };
+    std::mutex mirror_back_mutex_; // the members below: the retirement thread uses them too
+    std::deque<MirrorBack> mirror_backs_;
+    std::vector<Buffer> mirror_staging_;
+    std::vector<uint32_t> mirror_staging_free_;
+    uint64_t mirror_ring_bytes_ = 0, mirror_back_bytes_ = 0; // (statistics)
+
+    // ---------------------------------------- interpolation (interpolate.cpp)
+public: // record types, shared with interpolate.cpp's helpers
+    struct ConstantSource {
+        uint8_t stage; // 0 vertex, 1 pixel
+        uint8_t kind;  // 0 uniform block, 1 buffer resource
+        uint8_t index;
+        uint32_t address, size, stride;
+    };
+    struct ConstantSources {
+        ConstantSource slots[64];
+        uint32_t count = 0;
+        void add(const ConstantSource& s) {
+            if (count < 64 && s.size != 0) slots[count++] = s;
+        }
+        const ConstantSource* begin() const { return slots; }
+        const ConstantSource* end() const { return slots + count; }
+    };
+    struct SlotRecord {
+        uint8_t stage, kind, index;
+        uint32_t offset, size, stride;
+        bool big_endian;
+        uint64_t hash; // of the contents
+    };
+    struct DrawRecord {
+        uint64_t key;
+        uint32_t first_slot, slot_count;
+        uint64_t hash; // of all its constants
+        bool blend;    // a depth-tested (3D) draw: its constants blend in replays
+        bool has_range = false; // its vertex indices' range is known (shadows.cpp), for replays:
+        uint32_t first_index = 0, last_index = 0;
+        uint32_t look = 0;      // a fighter's look (draw.cpp's fighter_look), for replays
+        uint8_t look_kind = 0;
+        bool skipped = false;   // left out while its shaders compiled: replays leave it out too
+        bool whole_screen = false; // a draw of the 2D layer over the whole screen (Renderer::whole_screen)
+        bool spill = false;        // an effect past the screen's edges over a wide picture (screen_cover::spills)
+        uint8_t extend = 0;        // ... drawn on out to the picture's edges: 1 a tile, 2 a band (out_of_box)
+        // What the frame's draw found, for its replays (the same registers):
+        // its shaders and pipeline, and its converted indices in the upload
+        // ring while their chunk is not written again (ring_turns_).
+        const ShaderModule* vs = nullptr;
+        const ShaderModule* ps = nullptr;
+        const Pipeline* pipe = nullptr;
+        VkDeviceSize index_offset = 0;
+        uint32_t index_count = 0;
+        uint64_t index_turn = 0;
+    };
+    // A frame's draws and the constant data they read, copied into
+    // GPU-visible memory: the frame's own draws read it there too, so a
+    // replay sees exactly what the frame saw.
+    struct FrameRecord {
+        std::vector<DrawRecord> draws;
+        std::vector<SlotRecord> slots;
+        Buffer data;
+        size_t used = 0;
+        struct Snapshot {
+            uint32_t offset;
+            bool big_endian;
+            uint64_t hash;
+        };
+        std::map<uint64_t, Snapshot> snapshots; // (address << 32 | size) -> copy in data
+        bool overflow = false;
+        void clear();
+    };
+    struct Difference {
+        uint32_t changed = 0, large = 0, compared = 0, odd = 0;
+        double distance = 0;
+        // Nearer: fewer words that are not floats changed, then the floats
+        // moved less.
+        bool operator<(const Difference& o) const { return odd != o.odd ? odd < o.odd : distance < o.distance; }
+    };
+
+private:
+    Difference difference(const FrameRecord& a_frame, const DrawRecord& a, const FrameRecord& b_frame,
+                          const DrawRecord& b);
+    std::unordered_map<uint64_t, Difference> block_differences_; // (previous, current offset) -> difference
+    void init_interpolation();
+    uint32_t begin_draw_record(const Registers& regs, const Draw& d);
+    static constexpr uint32_t kMaxSnapshot = 256u << 10;
+    bool snapshot(uint32_t address, uint32_t size, uint32_t& offset, bool& swapped, uint64_t& hash);
+    void record_constants(uint32_t draw_index, const ConstantSources& sources, latte::abi::DrawConstants& dc);
+    void replace_constants(uint32_t draw_index, latte::abi::DrawConstants& dc);
+    struct Blend {
+        VkDeviceAddress address; // in the ring
+        uint32_t chunk;          // its ring chunk, marked used by each command buffer reading it
+    };
+    uint32_t frames_per_frame_ = 1; // frames shown per frame the title renders
+    // Frames are logged, their draws' constants recorded and the targets
+    // they carry kept (for the extra frames or the view window; set at swaps).
+    bool logging_ = false;
+    void create_records();
+    bool replaying_ = false;
+    // The view window (overlay::Window): the frame rendered again with the
+    // camera's matrix replaced, its TV image kept for the overlay.
+    bool view_replay_ = false;
+    std::unordered_map<uint32_t, Blend> view_blocks_; // recorded block offset -> it with the camera replaced (address 0: none)
+    std::vector<std::shared_ptr<const void>> view_windows_; // the windows whose cameras it looks for
+    Image view_image_;
+    bool view_image_valid_ = false;
+    uint32_t view_replaced_ = 0; // blocks the view replay found the camera in
+    uint64_t view_generation_ = 0; // overlay::window_generation() of the last view replay
+    std::vector<Target*> view_kept_; // targets the view replay puts back as they were
+    void view_constants(uint32_t draw_index, latte::abi::DrawConstants& dc);
+    bool replayed_ = false; // this frame's extra frames were rendered
+    float replay_t_ = 1.0f;          // blend position: 0 the previous frame, 1 this one
+    bool replay_blend_ = false;
+    uint32_t replay_draw_ = 0;
+    FrameRecord frame_records_[2];
+    uint64_t record_value_[2] = {}; // last submission reading each record
+    int current_record_ = 0;
+    std::vector<int32_t> match_;     // this frame's draw -> previous frame's, -1 none
+    std::unordered_map<uint64_t, Blend> blended_; // (previous, current offset) -> blend
+    std::unordered_map<uint32_t, uint32_t> shared_blocks_; // current offset -> previous, of the draws that pair
+    void forget_snapshots(uint32_t address, uint32_t size);
+    void note_target_written(const Target* t);
+    void note_target_read(const Target* t);
+    void copy_image(const Image& src, const Image& dst);
+    std::vector<Target*> carried_; // this frame's carried targets
+    uint64_t replays_ = 0, blended_replays_ = 0, skipped_replays_ = 0, busy_skipped_replays_ = 0, slow_skipped_replays_ = 0;
+    double match_seconds_ = 0, replay_seconds_ = 0;
+    // The command processor's time without commands: in the statistics'
+    // window, and in the frame just swapped (and that frame's time).
+    double idle_seconds_ = 0, frame_idle_seconds_ = 0, frame_seconds_ = 0;
+    std::chrono::steady_clock::time_point last_swap_{};
+    // Whether it has the time for the replays (want_replays), from averages
+    // over frames: its time to spare per frame without them, the frame's own
+    // work, and their time for each second of that work (which holds when a
+    // scene grows or shrinks). Then the last frame's replay time, and
+    // whether they are left out.
+    double spare_seconds_ = 1.0 / 60, work_seconds_ = 0, replay_ratio_ = 1.0, frame_replay_seconds_ = 0;
+    bool busy_skipping_ = false;
+    // The same for the GPU: its time for a frame's own work and for the
+    // replays (from the command buffers' timestamps, gathered over some
+    // frames), the replays' time for each second of that work, and whether
+    // they are left out because frame and replays would not fit in a frame
+    // of the title's (a GPU that cannot draw them would otherwise slow the
+    // title down, drawing every other one).
+    // While they are left out they are tried again now and then (a GPU
+    // whose clock follows its load measures its frame slower without
+    // them): for two windows, the second deciding, every 10 s at first and
+    // less often after each try that did not fit.
+    double gpu_work_window_ = 0, gpu_replay_window_ = 0, gpu_work_ = 0, gpu_replay_ratio_ = 0.9;
+    uint32_t gpu_window_frames_ = 0, gpu_window_replays_ = 0, gpu_window_behind_ = 0;
+    uint32_t gpu_retry_in_ = 600, gpu_retry_every_ = 600, gpu_trying_ = 0;
+    bool gpu_skipping_ = false, gpu_logged_skipping_ = false;
+    // While they are left out (and no view window or bench needs the log)
+    // the frames are not logged either: the log costs the frame itself
+    // (the constants' copies and the carried targets', on the command
+    // processor's thread, which shares a phone's fast cores with the title,
+    // and on the GPU, where a copy splits a tiling GPU's render pass:
+    // Snapdragon 732G at 960x540, 120 fps that showed no extra frame ran
+    // 43.5 fps, unlogged 50.3, 60 fps 50.7). Unlogged, the GPU's frame is
+    // the frame's own work; what the
+    // log adds to it (the last logged window's work to the second unlogged
+    // one's: the first still holds logged command buffers) scales it into
+    // what a frame with its extra frames would need, which may take them up
+    // again before the next try. A try that does not fit measures it anew.
+    bool gpu_unlogged_ = false;
+    uint32_t gpu_unlogged_windows_ = 0;
+    double gpu_last_window_work_ = 0, gpu_logged_work_ = 0, gpu_plain_work_ = 0, gpu_log_ratio_ = 1.0;
+    bool extra_frames_unlogged(); // logs_frames(), each frame: whether the next one stays unlogged
+    std::chrono::steady_clock::time_point replay_started_;
+
+    // ----------------------------------------------- presentation (present.cpp)
+    void start_presenter();
+    uint32_t take_present_image();
+    uint32_t copy_scan_to_present_image(uint64_t& ready);
+    void queue_present(uint32_t image, double time, uint64_t ready);
+    void show_frame();
+    void show_extra_frame();
+    void finish_frame_presentation();
+    void presenter_main();
+    void choose_presentation(double hz);
+    void present_timed(float reported_hz);
+    void present_every_refresh(float reported_hz);
+    void note_presentation(double scheduled, double presented);
+    // `why`: for the log (the first, the window's size, out of date...).
+    void create_swapchain(VkFormat image_format, const char* why);
+    // Presents image `index` once its copy (timeline value `ready`) is done;
+    // `present_id` > 0 tags the present for present waits. False if the
+    // swapchain had to be recreated (nothing was presented).
+    bool present_image(uint32_t index, uint64_t ready, uint64_t present_id = 0);
+    std::mutex queue_mutex_; // vkQueueSubmit and vkQueuePresentKHR from either thread
+    std::mutex present_mutex_;
+    std::condition_variable present_cv_;
+    struct QueuedFrame {
+        uint32_t image;
+        double time;    // steady clock seconds
+        uint64_t ready; // timeline value at which the image is complete
+        double reference; // when its slot was chosen (the frame's swap)
+        // Presenting every refresh: the refresh it is due at, the title
+        // vblank its frame started from, whether it is its frame's first
+        // image (and how many refreshes after the frame's first slot it is
+        // due: a frame without extra frames), and whether it was found
+        // complete.
+        int64_t due = 0, tick = 0;
+        int32_t offset = 0;
+        bool first = false, seen_ready = false, counted_late = false;
+        // Copied into a swapchain image already (early_copy_): which, of
+        // which swapchain.
+        uint32_t swap_index = UINT32_MAX;
+        uint64_t swap_generation = 0;
+    };
+    void queue_present(const QueuedFrame& f);
+    std::deque<QueuedFrame> present_queue_;
+    std::vector<Image> present_images_;
+    std::vector<uint8_t> present_free_;
+    uint32_t pending_real_ = UINT32_MAX; // interpolation: this frame's image, shown after its extra frames
+    uint64_t pending_ready_ = 0;
+    uint64_t last_image_ready_ = 0;     // timeline value of the newest presentation image
+    uint64_t previous_frame_ready_ = 0; // ... of the previous title frame's last image
+    uint32_t extra_frames_ = 0;
+    double frame_base_time_ = 0;
+    int64_t frame_base_due_ = 0, frame_base_tick_ = 0; // presenting every refresh
+    void queue_frame_image(uint32_t image, uint64_t ready, uint32_t n, bool first);
+    double frame_slot();
+    double last_slot_ = 0;                    // display time of the last frame's slot (GPU thread)
+    double slot_reference_ = 0;               // when the last slot was chosen
+    std::atomic<double> present_lead_{0.004}; // swap to slot, adapted by the presentation thread
+    // Presenting every refresh (FIFO, present waits) of a display that
+    // refreshes refreshes_per_frame_ times per title frame: the
+    // presentation thread drives the title's vblanks, frames are due at
+    // refresh counts.
+    std::atomic<bool> every_refresh_{false};
+    bool present_waits_ = false;           // the surface tells when presents reach the screen
+    bool swapchain_every_refresh_ = false; // the mode the swapchain was made for (presentation thread)
+    uint64_t swapchain_generation_ = 0;    // counts swapchain creations (presentation thread)
+    uint64_t present_id_ = 0;              // the last present id used (presentation thread)
+    // Presenting every refresh (presentation thread): the refresh the last
+    // present seen on screen showed at, and the last title vblank's; kept
+    // across mode changes so frames' due refreshes stay comparable.
+    int64_t refresh_count_ = 0, last_tick_ = -1;
+    double measured_hz_ = 0;               // presentation thread: the window's display measured unlike reported
+    // Under present_mutex_: the GPU thread is replacing the presentation
+    // images and waits for the presentation thread to let go of them.
+    bool present_release_ = false;
+    std::atomic<uint32_t> stolen_images_{0}; // taken back from the queue unshown (statistics)
+    // Without a compute queue the images are presented from the rendering
+    // queue, at times. Each is copied into a swapchain image by the GPU
+    // thread right after its frame's own work, in the queue's order, and
+    // only presented at its time: copied at its time, the copy waited on
+    // the GPU behind the next frame's work already sent and could miss its
+    // refresh (on a Thor's 120 Hz screen one image in ten or more showed a
+    // refresh late). An image that cannot be copied early (no swapchain
+    // image free at once, the window resized) is copied at its time as
+    // before; TTT2_PRESENT_LATE_COPY copies them all then.
+    bool early_copy_ = false;
+    std::timed_mutex swap_mutex_; // the swapchain: made, acquired from, presented to (either thread)
+    // Swapchain images held by images copied early, and images waiting to
+    // be copied at their time: early copies leave a swapchain image for
+    // each of those and three for the compositor (a nested KWin holds
+    // three), so that none takes the image an earlier one needs.
+    std::atomic<uint32_t> early_held_{0}, late_copies_{0};
+    std::atomic<uint32_t> missed_budget_{0}, missed_acquire_{0}, missed_busy_{0}, missed_other_{0}; // statistics
+    std::atomic<uint32_t> missed_behind_{0}; // statistics: not copied early, the presentation thread being behind
+    std::vector<uint8_t> rendered_signalled_; // per swapchain image: an early copy's semaphore not yet presented
+    uint32_t shown_early_ = 0, shown_late_ = 0, dropped_late_ = 0; // presentation thread (statistics)
+    uint32_t passed_over_ = 0; // presentation thread (statistics): images a newer one due already replaced
+    // Presenting at times: whether the presentation thread is behind, an image waiting for it more than a title
+    // frame after its time (under present_mutex_).
+    bool presentation_behind(double now) const;
+    // Presenting at times on a surface that tells when presents reach the screen: the presents not seen there yet
+    // (presentation thread), and whether the compositor holds the title's images back (no early copies then).
+    struct PendingPresent {
+        uint64_t id = 0, generation = 0;
+        double time = 0; // when presented
+    };
+    std::deque<PendingPresent> pending_presents_;
+    std::atomic<bool> compositor_behind_{false};
+    uint32_t behind_checks_ = 0;  // presentation thread: images in a row at whose time the compositor was behind
+    uint32_t dropped_behind_ = 0; // presentation thread (statistics)
+    bool compositor_backlog(double now);
+    struct EarlyCopy {
+        uint32_t index = UINT32_MAX; // swapchain image
+        uint64_t generation = 0;     // of swapchain_generation_
+    };
+    std::vector<EarlyCopy> early_copies_;     // per presentation image (GPU thread, read under present_mutex_)
+    std::vector<VkSemaphore> early_acquired_; // acquire semaphores, each free again once its copy's submit is done
+    std::vector<uint64_t> early_acquired_value_;
+    uint32_t early_next_ = 0;
+    std::atomic<bool> swapchain_stale_{false}; // an early copy was taken back unshown: make the swapchain again
+    VkSemaphore submit_wait_ = VK_NULL_HANDLE, submit_signal_ = VK_NULL_HANDLE; // binary, for the next submit
+    bool copy_into_swapchain(uint32_t image, uint64_t& ready);
+    bool present_early_copy(const QueuedFrame& f, uint64_t present_id);
+    // TTT2_TRACE_SCREEN (presenting at times, a surface with present
+    // waits): when each image reached the screen, as refreshes between
+    // them, every 10 s. A thread watches the presents.
+    bool screen_trace_ = false;
+    struct ScreenTrace {
+        uint64_t id = 0, generation = 0;
+        double time = 0; // the time it was meant for
+    };
+    std::mutex trace_mutex_;
+    std::condition_variable trace_cv_;
+    std::deque<ScreenTrace> traced_;
+    void watch_screen();
+    // Records the copy of a presentation image into a swapchain image
+    // (letterboxed, scaled by a blit; from the rendering queue).
+    void record_present_blit(VkCommandBuffer cb, const Image& src, uint32_t index);
+#if defined(__ANDROID__)
+    void make_turn_pipeline();
+    void record_present_turned(VkCommandBuffer cb, const Image& src, uint32_t index, DescriptorPools* pools);
+    void make_turn_draw_pipeline(VkFormat format);
+    void record_present_turned_draw(VkCommandBuffer cb, const Image& src, uint32_t index, DescriptorPools* pools);
+#endif
+    host::touch::Rect shown_picture(int32_t extent_w, int32_t extent_h, const Image& src, bool* one_to_one);
+    std::atomic<uint32_t> refreshes_per_frame_{1};
+    double refresh_period_ = 1.0 / 60.0;          // seconds
+    std::atomic<int64_t> tick_refresh_{0};        // refresh of the last title vblank
+    std::atomic<double> tick_time_{0};            // and when it was seen
+    std::vector<float> swap_delays_;              // GPU thread: swap after its vblank, ms (statistics)
+    std::atomic<int32_t> refresh_lead_{0};        // title vblank to the frame's first image, in refreshes
+    int64_t frame_due();
+    bool compute_present_ = false;        // presenting from a compute queue with a scaling shader
+    uint32_t present_family_ = 0;
+    VkQueue present_queue_handle_ = VK_NULL_HANDLE;
+    VkPipelineLayout scale_layout_ = VK_NULL_HANDLE;
+    VkPipeline scale_pipeline_ = VK_NULL_HANDLE;
+    VkSampler scale_sampler_ = VK_NULL_HANDLE;
+    std::vector<VkImageView> swapchain_views_;
+    VkCommandPool present_pool_ = VK_NULL_HANDLE;
+    VkCommandBuffer present_cmd_ = VK_NULL_HANDLE;
+    VkFence present_fence_ = VK_NULL_HANDLE;
+
+    // ------------------------------------------------- overlay (overlay.cpp)
+    // Draws gpu/overlay.h's quads over a presentation image.
+    void draw_overlay(const Image& target);
+    VkShaderModule overlay_module(const char* source, bool vertex);
+    VkPipeline overlay_pipeline(VkFormat format, bool opaque = false); // opaque: the image's alpha left out
+    // The overlay's solids: `pass` 0 their nearest depths, 1 their colours
+    // there, 2 those in front.
+    VkPipeline overlay_solid_pipeline(VkFormat format, int pass);
+    // (view: the part of the TV image they are seen in, in its pixels)
+    // (area: the part of the image that the TV's 1280 x 720 covers, x, y,
+    // width, height; null: all of it)
+    void draw_overlay_solids(const Image& target, const void* scene, const float* view_projection, const float* view,
+                             const float* area = nullptr);
+    void overlay_box(const Image& target, float box[4]) const;
+    // An overlay atlas as an image, uploaded when the layer's atlas changes.
+    struct OverlayAtlas {
+        Image image;
+        const void* source = nullptr;      // the atlas `image` holds
+        std::shared_ptr<const void> keep;  // (kept, so its address names it)
+    };
+    void draw_overlay_quads(const Image& target, OverlayAtlas& cached,
+                            const std::shared_ptr<const overlay::Atlas>& atlas,
+                            const std::shared_ptr<const std::vector<overlay::Quad>>& quads,
+                            const float* area = nullptr, bool bounded = false);
+    void draw_overlay_image(const Image& target, const Image& image, const std::vector<overlay::Quad>& quads,
+                            bool opaque = false, const float* area = nullptr, bool bounded = false);
+    VkPipelineLayout overlay_solid_layout_ = VK_NULL_HANDLE;
+    std::map<std::pair<VkFormat, int>, VkPipeline> overlay_solid_pipelines_;
+    Image overlay_depth_; // the solids' depths, at the presentation images' size
+    VkPipelineLayout overlay_layout_ = VK_NULL_HANDLE;
+    VkSampler overlay_sampler_ = VK_NULL_HANDLE;
+    std::map<std::pair<VkFormat, bool>, VkPipeline> overlay_pipelines_;
+    OverlayAtlas overlay_atlas_, overlay_hud_atlas_, overlay_pointer_atlas_, overlay_pad_atlas_;
+    // (CATONIX) The FPS counter (gpu/fps_counter.h), over everything when display.ini's show_fps is on.
+    OverlayAtlas overlay_fps_atlas_;
+    fps_counter::Meter fps_meter_;
+    std::shared_ptr<const std::vector<overlay::Quad>> fps_quads_;
+    float fps_aspect_ = 0;
+    int64_t overlay_capture_ = -1; // TTT2_CAPTURE: the TV capture to save again with the overlay
+
+    // ------------------------------------------------------ misc (renderer.cpp)
+    void load_pipeline_cache();
+    void save_pipeline_cache();
+    void capture();
+    void save_image(const Image& image, const std::string& path);
+    int64_t captured_frame_ = -1; // TTT2_CAPTURE: frame number and index of the last capture
+    uint32_t captured_index_ = 0;
+    uint32_t sequence_left_ = 0, sequence_frame_ = 0; // TTT2_CAPTURE_SEQUENCE: frames still to save
+    uint32_t sequence_index_ = 0;                     // and the capture it follows
+    bool sequence_saving_ = false;
+    void save_sequence_image(uint32_t n);
+
+    float scale_ = 1; // upscaling factor of screen-sized targets: 1, 1.5, 2, 3 or 4
+    // The screen-sized targets' scale by axis: scale_ both on a 16:9
+    // picture; x larger for a wider one, y for a higher one (set_picture).
+    Scale screen_scale_;
+    // The 16:9 box of the 2D layer in the TV image, in image pixels (its
+    // top left; scale_ times the title's 1280 x 720), and the picture
+    // (1280 x 720 times screen_scale_, rounded up).
+    int32_t box_x_ = 0, box_y_ = 0;
+    uint32_t picture_w_ = 1280, picture_h_ = 720;
+    void set_picture(float aspect); // (0 or 16/9: the 16:9 picture)
+    // The screen's shape changed (the window resized, F11): once it has
+    // kept its new shape for a moment, the screen-sized targets and what
+    // was copied from them are made again at the new picture's size, their
+    // content scaled into them (between frames: renderer.cpp).
+    void check_picture();
+    void rescale_target(Target& t, Scale scale);
+    float picture_aspect_ = 0;      // the shape set_picture was given
+    float pending_aspect_ = 0;      // another the screen has had since pending_since_
+    double pending_since_ = 0;
+    // (CATONIX) The screen-sized targets made again at the current scale_ and screen_scale_ (after the picture's
+    // shape or the scale changed): their content scaled, what was copied from them found again.
+    void rescale_screen_targets();
+    // (CATONIX) A lighter scale on heavy screens (picture_scale.h), by the GPU time of the title's drawn frames.
+    // TTT2_DYNAMIC_SCALE=0: off.
+    void check_load();
+    std::optional<PictureScale> picture_scale_;
+    // (CATONIX) The title's speed kept (keep_speed.h): whether the frame the title makes now is spared, and the
+    // statistics' counts. spare(): whether such a frame may leave this target as it is, which every use of one as a
+    // destination asks (also in the frames drawn: it counts them); a use that may not makes the target whole first.
+    KeepSpeed keep_speed_;
+    bool keep_speed_on_ = false, spared_ = false;
+    bool ended_spared_ = false; // the frame just swapped was
+    uint64_t spared_frames_ = 0, spared_draws_ = 0, spared_kept_ = 0;
+    // Why draws of spared frames were made after all, for the log: into a target whose width had just changed, into
+    // one not drawn in each of the last frames (the place of the last), into one the title reads back.
+    enum Kept : uint8_t { kNewWidth, kNotEachFrame, kReadBack };
+    uint64_t kept_for_[3] = {}, width_changes_ = 0;
+    uint32_t kept_at_ = 0;
+    uint8_t why_kept(const Target& t) const;
+    void touch(Target& t);
+    bool may_spare(const Target& t) const;
+    void keep_target(Target& t);
+    bool spare_copy(Target& to); // a copy or resolve into `to`: whether it is left out
+    void plan_spared_frame();
+
+    double load_busy_ = 0;          // GPU time of the title's frames since the last check
+    // (CATONIX) A frame profiled by itself when the GPU is over its budget (at most a few a run): which targets
+    // took the time (profile_report's "by target" lines).
+    unsigned auto_profiles_ = 0;
+    double auto_profile_at_ = 0;
+    bool profile_wanted_ = false;
+    // The TV image's target (the one the title copies to the TV's scan
+    // buffer: its address), and whether a draw into `color` with `depth`
+    // belongs to the 2D layer kept in the 16:9 box: a draw into the TV
+    // image with a depth buffer (Lumen's draws: the HUD, the menus; the
+    // scene's picture is drawn into it without one).
+    uint32_t tv_address_ = 0;
+    bool boxed(const Target* color, const Target* depth) const {
+        return (box_x_ != 0 || box_y_ != 0) && color != nullptr && depth != nullptr && color->address == tv_address_ &&
+               color->scale.upscaled();
+    }
+    // What a draw of the 2D layer covers of the screen (gpu/screen_cover.h),
+    // for quads (strips of four vertices) of Lumen's two vertex shaders
+    // (draw.cpp); others: kPart. `vertices`: vertex buffer 0's guest address.
+    screen_cover::Cover whole_screen(const Registers& regs, const Draw& d, uint32_t vertices, const ShaderModule* ps);
+    // Whether the texture of resource `words`, as loaded, has a dark border
+    // all round (screen_cover::dark_border; worked out once per contents).
+    bool dark_border(const uint32_t words[7]);
+    void spill_into_box(latte::abi::DrawConstants& dc, const ShaderModule* vs);
+    // A tile at the edge of a fill of tiles (`how` 1, screen_cover::Cover::
+    // kTile) or a band from edge to edge (2, kBand), spilling: drawn on out
+    // to the picture's edges, one strip in the upload ring; returns its
+    // vertex count (the draw's own when it cannot).
+    uint32_t out_of_box(latte::abi::DrawConstants& dc, uint32_t count, uint8_t how);
+    std::vector<std::array<std::array<float, 10>, 4>> extend_quads_; // (out_of_box's, kept for their memory)
+    // How far the 2D layer's textured quads of each piece of a texture
+    // (texture, texture coordinates, size) reached in this and the last
+    // frame (screen_cover::Spread), for tiles_across.
+    std::unordered_map<uint64_t, screen_cover::Spread> tiles_now_, tiles_before_;
+    uint64_t tiles_frame_ = UINT64_MAX;
+    // Whether the TV image has had a draw over its whole picture since it
+    // was cleared (the scene's picture, a 2D screen's background): a fill
+    // over the whole screen of the 2D layer then covers the whole picture
+    // too, and an effect past the screen's edges spills out of the box.
+    bool tv_wide_ = false;
+    Context ctx_;
+    GuestMemory guest_;
+    UploadRing ring_;
+    // Zeros, the address of an empty buffer in a draw's constants: shaders
+    // read buffers without branching on their size (latte/translate.cpp).
+    Buffer zeros_;
+    // Command buffers in turn, each reused once the GPU finished it; a
+    // timeline semaphore counts finished submissions.
+    static constexpr uint32_t kSlots = 32;
+    struct Slot {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        uint64_t value = 0; // timeline value of its last submission
+        bool replay = false; // begun while a replay was recorded (its GPU time is the replays')
+        bool spared = false; // begun in a frame that was spared (keep_speed.h)
+        DescriptorPools descriptors; // without push descriptors: its sets' pools
+    };
+    VkCommandPool pool_ = VK_NULL_HANDLE;
+    Slot slots_[kSlots];
+    uint32_t slot_ = 0;
+    VkCommandBuffer cmd_ = VK_NULL_HANDLE; // being recorded
+    bool recording_ = false;
+    VkSemaphore timeline_ = VK_NULL_HANDLE;
+    uint64_t submitted_ = 0;               // value of the last submission
+    uint64_t chunk_value_[UploadRing::kChunks] = {}; // last submission using each upload chunk
+    uint32_t chunks_touched_ = 0;          // by the command buffer being recorded
+    uint64_t ring_turns_[UploadRing::kChunks] = {}; // times each chunk was taken to be written from its start
+    uint64_t events_ = 1;
+
+    // Current dynamic rendering pass.
+    bool rendering_ = false;
+    // A draw wrote stream-out data (guest memory, from the vertex shader)
+    // since the last barrier: draws reading it need one, outside a pass.
+    bool stream_out_pending_ = false;
+    std::array<const Target*, 8> pass_colors_{};
+    const Target* pass_depth_ = nullptr;
+    uint32_t pass_width_ = 0, pass_height_ = 0;
+    const Pipeline* bound_pipeline_ = nullptr;
+    // The draws' dynamic state as the command buffer being recorded has it,
+    // so that a draw sets only what changed (draw.cpp). Not valid in a new
+    // command buffer, nor after the overlay's pipelines (whose state is
+    // static but for the viewport and scissor).
+    struct DynamicState {
+        VkViewport viewport;
+        VkRect2D scissor;
+        uint32_t cull, front_face, topology, restart, discard, bias_enable, bias_set;
+        float bias[3];   // constant, clamp, slope
+        float blend[4];
+        uint32_t depth_test, depth_write, depth_compare, stencil_test;
+        std::array<uint32_t, 4> stencil_op[2];   // per face: fail, pass, depth fail, compare
+        std::array<uint32_t, 3> stencil_mask[2]; // per face: reference, compare mask, write mask
+    };
+    DynamicState dynamic_{};
+    bool dynamic_valid_ = false;
+
+    std::vector<std::unique_ptr<Target>> targets_;
+    std::unordered_map<uint64_t, std::unique_ptr<Texture>> textures_;
+    // Textures and shader programs by the 64 KiB pages of guest memory they
+    // use, for the CPU-write and cache-invalidation notices (hundreds a frame).
+    std::unordered_map<uint32_t, std::vector<Texture*>> texture_pages_;
+    std::unordered_map<uint32_t, std::vector<uint64_t>> program_pages_;
+    template <typename F>
+    void for_pages(uint32_t address, uint64_t end, F f) {
+        for (uint64_t page = address >> 16; page <= (end - 1) >> 16; ++page) f(static_cast<uint32_t>(page));
+    }
+    std::unordered_map<uint64_t, VkSampler> samplers_;
+
+    shaderc_compiler* compiler_ = nullptr;
+    struct ProgramEntry {
+        uint64_t hash;
+        latte::Program program;
+        bool ok;
+    };
+    std::unordered_map<uint64_t, ProgramEntry> programs_;  // by address/size
+    // By program and environment (null: the shader failed), and by
+    // translation (shared by the environments that translate alike).
+    std::unordered_map<uint64_t, const ShaderModule*> shaders_;
+    std::unordered_map<uint64_t, std::unique_ptr<ShaderModule>> modules_;
+    std::map<std::pair<uint64_t, uint32_t>, VkPipelineLayout> layouts_; // (textures, registers), blocks
+    std::unordered_map<uint64_t, std::unique_ptr<Pipeline>> pipelines_;
+    VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    std::atomic<uint32_t> new_pipelines_{0}; // (workers count too)
+
+    // Shaders compiled in the background (display.ini's async_shaders):
+    // the compiler and the driver's pipeline compile run on workers, and
+    // a draw whose pipeline is not ready yet is left out, unless leaving
+    // it out could do more than delay a part of the picture (draw.cpp).
+    bool async_shaders_ = false;
+    JobPool jobs_;
+    std::atomic<uint32_t> pipeline_jobs_{0}; // pipelines being made on workers
+    // The shaders' record (draw.cpp): read at the start; on Android without "Prepare shaders before playing" its
+    // pipelines made into the caches in the background.
+    void prepare_recorded_shaders();
+    void stop_recorded_shaders();
+    std::thread recorded_shaders_;
+    std::atomic<bool> recorded_shaders_stop_{false};
+    uint32_t max_late_pipelines_ = 0;        // new ones go to the workers only while there are fewer
+    uint32_t frame_late_pipelines_ = 0, max_frame_late_pipelines_ = 4; // and so many a title frame
+    // This draw's shaders and pipeline are made on the gpu thread, at once
+    // (always without the setting; with it, see draw()).
+    bool compile_inline_ = true;
+    bool compile_whole_ = true; // a pipeline the driver refuses is asked for in all other ways at once, here
+    void other_ways(Pipeline& p, std::function<bool(VkPipeline*)> make);
+    // TTT2_TRACE_SHADERS=1: what first uses cost. This frame's, on the
+    // gpu thread (ms), and the totals; the workers' own time apart.
+    struct ShaderCosts {
+        uint32_t translated = 0, loaded = 0, compiled = 0, pipelines = 0, hits = 0, queued = 0, waits = 0, skipped = 0;
+        double translate_ms = 0, load_ms = 0, compile_ms = 0, pipeline_ms = 0, hit_ms = 0, wait_ms = 0;
+        void add(const ShaderCosts& o);
+        bool any() const { return translated || pipelines || hits || queued || waits || skipped; }
+    };
+    bool trace_shaders_ = false;
+    ShaderCosts frame_costs_, total_costs_;
+    double trace_last_swap_ = 0, longest_frame_ = 0;
+    uint64_t long_frames_[4] = {}, long_compile_frames_[4] = {}; // over 25, 33.4, 50, 100 ms; those with first-use work in them
+    std::atomic<uint64_t> worker_shaders_{0}, worker_pipelines_{0}, worker_shader_us_{0}, worker_pipeline_us_{0};
+    void trace_shader_frame();
+
+    // Scan-out: the last frame copied to each scan buffer (TV, DRC).
+    // The TV's and the GamePad's images. They stay in the target the title
+    // copied them from until something needs them apart (scan_image) or the
+    // target changes (release_scan): shown straight from the target, the TV
+    // image saves a copy a frame, and the GamePad's is rarely looked at.
+    struct ScanSource {
+        const Target* target = nullptr;
+        uint32_t width = 0, height = 0;
+        uint32_t title_width = 0, title_height = 0; // (its size in the title's pixels)
+        bool shown = false; // its frame went out: not kept when the target changes
+    };
+    ScanSource scan_source_[2];
+    Image scan_[2];
+    bool scan_valid_[2] = {};
+    // The GamePad's own picture (gpu::gamepad_view): the target the title
+    // copies to the GamePad when it is not the one it copies to the TV.
+    // While nothing wants it, the draws into it alone are left out and it is
+    // not copied.
+    const Target* tv_target_ = nullptr;
+    const Target* gamepad_target_ = nullptr;
+    uint64_t gamepad_draws_ = 0; // draws left out since the last report
+    const Image& scan_image(int index);
+    void release_scan(const Target& t);
+    void scans_shown() { scan_source_[0].shown = scan_source_[1].shown = true; }
+
+    // Window presentation.
+    VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+    VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
+    VkFormat swapchain_format_ = VK_FORMAT_UNDEFINED;
+    VkExtent2D swapchain_extent_{};
+#if defined(__ANDROID__)
+    VkExtent2D swapchain_window_{};  // the window's size it was made for
+    VkExtent2D swapchain_logical_{}; // its picture's size the window's way round (the extent, unless turned a quarter)
+    VkSurfaceTransformFlagBitsKHR turn_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR; // turned for the screen here
+    VkPipelineLayout turn_layout_ = VK_NULL_HANDLE;
+    VkPipeline turn_pipeline_ = VK_NULL_HANDLE;
+    // (CATONIX) Turned by drawing: a render pass draws the turned picture into
+    // the swapchain image, which then needs no storage writes (TTT2_TURN).
+    bool turn_by_draw_ = false;
+    VkPipelineLayout turn_draw_layout_ = VK_NULL_HANDLE;
+    VkPipeline turn_draw_pipeline_ = VK_NULL_HANDLE;
+    VkFormat turn_draw_format_ = VK_FORMAT_UNDEFINED;
+#endif
+    std::vector<VkImage> swapchain_images_;
+    VkSemaphore acquired_ = VK_NULL_HANDLE;
+    std::vector<VkSemaphore> rendered_;
+#if defined(__ANDROID__)
+    // Android takes the window's surface away while the app is in the
+    // background (host::window_surface): nothing is shown then, and the new
+    // surface it gives afterwards gets a swapchain of its own (present.cpp).
+    uint64_t surface_made_ = 1;  // host::window_surface() surface_ was made for
+    bool surface_lost_ = false;  // no swapchain could be made or presented to on it
+    bool system_turns_ = false;  // the swapchain is the window's way, the system turns it for the screen
+    bool android_surface();      // whether there is one to present to now (swap_mutex_ held)
+    void lose_surface(const char* why);
+#endif
+
+    // TTT2_TRACE_FRAME=n: log every command of frame n (counted from 0).
+    bool tracing() const { return frame_number_ == trace_frame_; }
+    uint64_t frame_number_ = 0;
+    uint64_t trace_frame_ = UINT64_MAX;
+
+    // TTT2_PROFILE_AT=seconds: GPU time of every operation of one frame.
+    void profile_mark(const char* what, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0);
+    void profile_report();
+    VkQueryPool profile_pool_ = VK_NULL_HANDLE;
+    bool profiling_ = false;
+    uint64_t profile_frame_ = UINT64_MAX;
+    struct ProfileMark {
+        const char* what;
+        uint32_t a, b, c;
+    };
+    std::vector<ProfileMark> profile_marks_;
+
+    // TTT2_GPU_BENCH (bench.cpp).
+    struct Bench {
+        enum : uint32_t { kNoDraws = 1, kNoClears = 2, kNoCopies = 4, kOnePixel = 8, kNullTextures = 16, kStreamOut = 32,
+                          kSkipPass = 64, kSkipShader = 128, kOldWays = 256, kPresentCopy = 512,
+                          kNoLoads = 1024, kNoStores = 2048, kNoDepthStores = 4096, kOneTriangle = 8192,
+                          kSets = 16384, kDecoded = 32768, kSoCompute = 65536, kPoison = 131072, kPoisonOnly = 262144, kSoCheck = 524288, // (the last six: TTT2_GPU_AB's)
+                          kGamepadView = 1048576 }; // (the GamePad's own picture drawn: gpu::gamepad_view)
+        Image present_copy;
+        struct Variant {
+            std::string name;
+            uint32_t flags = 0, pass = 0;
+            uint64_t shader = 0;
+        };
+        struct Pass {
+            uint32_t address = 0, width = 0, height = 0, draws = 0, vertices = 0;
+            bool depth = false;
+            uint64_t vs = 0, ps = 0;
+        };
+        bool on = false, done = false;
+        uint32_t flags = 0, pass = UINT32_MAX, repeat = 1;
+        size_t index = 0;
+        uint64_t replay_start = 0;
+        double started = 0, whole = 0;
+        std::vector<Variant> variants;
+        std::vector<Pass> passes;
+        std::map<uint64_t, Pass> shaders;
+    };
+    Bench bench_;
+    void bench_finish();
+    // TTT2_GPU_AB=start[,interval[,rounds]] (bench.cpp): frames rendered
+    // again the native way and each fallback's way, their TV images saved.
+    bool ab_next();
+    void ab_finish();
+    double ab_at_ = -1;
+    uint32_t ab_round_ = 0;
+
+    // Statistics, printed every ten seconds.
+    uint64_t frames_ = 0, draws_ = 0, skipped_draws_ = 0, waits_ = 0;
+    double wait_seconds_ = 0, busy_seconds_ = 0;
+    VkQueryPool busy_pool_ = VK_NULL_HANDLE; // two timestamps per slot
+    double window_start_ = 0;
+#if defined(__ANDROID__)
+    // Android's performance hints: the frame's start and this thread's CPU
+    // time then, the GPU time already reported.
+    void hint_frame();
+    int64_t hint_start_ns_ = 0, hint_cpu_ns_ = 0;
+    double hint_busy_seconds_ = 0;
+#endif
+};
+
+} // namespace cafe::gpu::vk

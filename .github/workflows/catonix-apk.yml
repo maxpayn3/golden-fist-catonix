@@ -1,0 +1,304 @@
+name: CATONIX APK
+# The CATONIX fork's phone APK (the upstream workflow's Android ARM64 job), on each push to main or by hand.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  android-apk:
+    # The Android app for phones (arm64-v8a), made as its hand-overs are (tools/android/*.sh, no Gradle; android/
+    # README.md): the launcher, the GPU check, Turnip with libadrenotools, and the kit with the phone's own clang and
+    # lld, with which the phone builds the game from the player's .wua. Nothing of the game is in it (check_apk.py
+    # looks), and it is signed with a key apk.sh makes in this run: a test build (android-sign signs the release's).
+    # The phone's clang and lld (~40 min to build here), Turnip and the downloads are kept in the cache, each under its
+    # scripts' hash and the NDK's version: warm runs take them from there.
+    name: Android ARM64 (CATONIX APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      NDK_VERSION: 30.0.16248370
+      WORK: /home/runner/android-work
+      # Mesa's development version of Dec 18, 2026 (27.0.0-devel), for Settings > Launcher > Vulkan driver's "Newer
+      # Turnip": it knows Adreno 812, 825 and 831, which 26.3 does not.
+      MESA_NEW: e174899d8026b3993e9e5c345e145e42b8d05f41
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # (the APK's versionCode is the number of commits)
+      - name: Room on the disk (the runner's other SDKs and NDKs)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk /opt/ghc /usr/local/.ghcup /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/powershell /usr/local/julia*
+          mkdir -p "$WORK"
+          df -h / "$WORK"
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Android SDK packages (the NDK, build-tools and platform the scripts pin)
+        run: |
+          bt=$(sed -n 's/^build_tools_version=//p' tools/android/apk.sh)
+          platform=$(sed -n 's/^platform=//p' tools/android/apk.sh)
+          ndk=$(sed -n 's/^ndk_version=//p' tools/android/build.sh)
+          [ "$ndk" = "$NDK_VERSION" ] || { echo "::error::tools/android/build.sh pins NDK $ndk, this job $NDK_VERSION"; exit 1; }
+          sdkmanager=$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager
+          { yes || :; } | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" --install "ndk;$ndk" "build-tools;$bt" "platforms;$platform" platform-tools > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+      - name: Build tools (Turnip's Meson and Python modules, LLVM's Ninja, the icon's rsvg-convert)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ninja-build bison flex glslang-tools librsvg2-bin \
+            python3-mako python3-yaml python3-packaging > /dev/null
+          pipx install meson > /dev/null
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v6
+        # (the pack maker's Python modules are compiled by the version that runs them)
+        id: python313
+        with:
+          python-version: "3.13"
+          update-environment: false
+      - run: python3 tools/setup_deps.py
+      - name: Kept Python, numpy and Pillow for the phone
+        id: python
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.WORK }}/python-out
+          key: android-python-arm64-v8a-ndk${{ env.NDK_VERSION }}-${{ hashFiles('tools/android/python.sh', 'tools/android/python_zip.py') }}
+      - name: Python, numpy and Pillow for the phone (tools/android/python.sh)
+        if: steps.python.outputs.cache-hit != 'true'
+        env:
+          PYTHON: ${{ steps.python313.outputs.python-path }}
+        run: |
+          tools/android/python.sh arm64-v8a "$WORK/python" "$WORK/python-out"
+          rm -rf "$WORK/python"
+      - if: steps.python.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.WORK }}/python-out
+          key: ${{ steps.python.outputs.cache-primary-key }}
+      - name: The in-app online server's handshake, as the game talks (tests/catonix_online)
+        run: |
+          sudo apt-get install -y libssl-dev >/dev/null
+          T=$(mktemp -d)
+          python3 -m pip install --quiet --target "$T/py" --break-system-packages pycryptodome \
+            || python3 -m pip install --quiet --target "$T/py" pycryptodome
+          export PYTHONPATH="$T/py"
+          cp tests/catonix_online/client.py tests/catonix_online/two_phones.py "$T/"
+          clang++ -std=c++20 -shared -fPIC -Wl,-Bsymbolic -Iruntime/include -Iruntime/src tests/catonix_online/bridge.cpp \
+            runtime/src/os/nex_server.cpp runtime/src/os/cloud.cpp runtime/src/os/direct.cpp -lcrypto -o "$T/libnex.so"
+          (cd "$T" && HOME=$(mktemp -d) python3 client.py | tail -1 | grep -qx "ALL OK")
+          (cd "$T" && HOME=$(mktemp -d) MINOR=0 python3 client.py | tail -1 | grep -qx "ALL OK")
+          echo "online handshake: ALL OK (minor version 3 and 0)"
+          (cd "$T" && HOME=$(mktemp -d) python3 two_phones.py | tail -1 | grep -qx "two phones: ALL OK")
+          (cd "$T" && HOME=$(mktemp -d) MINOR=0 python3 two_phones.py | tail -1 | grep -qx "two phones: ALL OK")
+          (cd "$T" && HOME=$(mktemp -d) CLOUD=node NODE_BRIDGE="$GITHUB_WORKSPACE/server/test/stdio_bridge.mjs" \
+            python3 two_phones.py | tail -1 | grep -qx "two phones: ALL OK")
+          echo "two phones in one match: ALL OK (and through the real server code)"
+          node server/test/wiiu.test.mjs
+      - name: Guest memory copied for the GPU, the title's speed kept, the settings and the texts (tests/)
+        run: |
+          T=$(mktemp -d)
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Iruntime/src tests/mirror_test.cpp \
+            runtime/src/gpu/vulkan/mirror.cpp -lpthread -o "$T/mirror" &
+          clang++ -std=c++20 -O1 -Iruntime/src tests/keep_speed_test.cpp -o "$T/speed" &
+          clang++ -std=c++20 -O1 -Iruntime/src tests/steady_test.cpp -o "$T/steady" &
+          clang++ -std=c++20 -O1 -Iruntime/src tests/step_rate_test.cpp -o "$T/steps" &
+          clang++ -std=c++20 -O1 -Iruntime/src tests/picture_scale_test.cpp -o "$T/scale" &
+          clang++ -std=c++20 -O1 -Iruntime/src tests/online_match_test.cpp -o "$T/match" &
+          clang++ -std=c++20 -O1 -Iruntime/src tests/other_ways_test.cpp -o "$T/ways" &
+          clang++ -std=c++20 -O1 -Iruntime/src tests/cat_power_test.cpp -o "$T/cat" &
+          clang++ -std=c++20 -O1 -Iruntime/src tests/display_settings_test.cpp \
+            runtime/src/host/display_settings.cpp -o "$T/settings" &
+          clang++ -std=c++20 -O1 -DTTT2_PHONE_SETTINGS -Iruntime/src tests/phone_settings_test.cpp \
+            runtime/src/host/display_settings.cpp -o "$T/phone" &
+          wait
+          "$T/phone"
+          "$T/mirror"
+          "$T/speed"
+          "$T/steady"
+          "$T/steps"
+          "$T/scale"
+          "$T/match"
+          "$T/ways"
+          "$T/cat"
+          clang++ -std=c++20 -O1 -Iruntime/src tests/select_portrait_test.cpp -o "$T/portraits"
+          "$T/portraits"
+          clang++ -std=c++20 -O1 -w -Ilauncher/ui/third_party -Ilauncher/ui/src tests/glyph_outline_test.cpp -o "$T/letters"
+          "$T/letters" launcher/ui/fonts/Inter/InterDisplay-ExtraBoldItalic.otf
+          tests/cat_fight_test.sh
+          tests/online_fighters_test.sh
+          tests/receive_gives_way_test.sh
+          clang++ -std=c++20 -O1 -Ilauncher/builder/src tests/compile_key_test.cpp -o "$T/key"
+          "$T/key" runtime/include
+          clang++ -std=c++20 -O1 -Ilauncher/builder/src tests/compile_room_test.cpp -o "$T/room"
+          "$T/room"
+          "$T/settings" "$T/settings.d"
+          python3 launcher/i18n/extract.py --check
+      - name: Fighters > Tekken 3 as the phone shows it (tests/phone_page)
+        run: |
+          cmake -B "$RUNNER_TEMP/page" -G Ninja tests/phone_page > /dev/null
+          ninja -C "$RUNNER_TEMP/page" phone_page_test > /dev/null
+          "$RUNNER_TEMP/page/phone_page_test"
+      - name: The screen-turning shaders compile (glslangValidator, Vulkan 1.3)
+        run: python3 tools/android/check_turn_shaders.py runtime/src/gpu/vulkan/present.cpp
+      - name: Kept clang and lld for the phone
+        id: toolchain
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.WORK }}/toolchain-out
+          key: android-toolchain-arm64-v8a-ndk${{ env.NDK_VERSION }}-${{ hashFiles('tools/android/toolchain.sh') }}
+      - name: clang and lld for the phone (tools/android/toolchain.sh)
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          tools/android/toolchain.sh arm64-v8a "$WORK/llvm" "$WORK/toolchain-out"
+          rm -rf "$WORK/llvm"
+      - if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.WORK }}/toolchain-out
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
+      - name: Kept Turnip
+        id: turnip
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.WORK }}/turnip
+          key: android-turnip-ndk${{ env.NDK_VERSION }}-${{ env.MESA_NEW }}-${{ hashFiles('tools/android/turnip.sh', 'tools/android/turnip_patch.py') }}
+      - name: Turnip (tools/android/turnip.sh)
+        # (kept: the library, its driver package and Mesa's licence, which the APK's NOTICE quotes)
+        if: steps.turnip.outputs.cache-hit != 'true'
+        run: |
+          keep() {
+            mesa=$(ls -d "$WORK"/mesa/source/mesa-*)
+            mkdir -p "$1/source/$(basename "$mesa")/docs"
+            cp "$mesa/docs/license.rst" "$1/source/$(basename "$mesa")/docs/"
+            cp "$WORK"/mesa/libvulkan_freedreno.so "$WORK"/mesa/turnip-mesa-*.zip "$1/"
+            grep -oE 'GPUId\((chip_id=0x[0-9a-fA-F]+, name="[^"]+"|[678][0-9]+)' "$mesa/src/freedreno/common/freedreno_devices.py" | tail -60
+            rm -rf "$WORK/mesa"
+          }
+          tools/android/turnip.sh "$WORK/mesa"
+          keep "$WORK/turnip"
+          MESA_COMMIT=$MESA_NEW tools/android/turnip.sh "$WORK/mesa"
+          keep "$WORK/turnip/new"
+          ls -l "$WORK"/turnip/*.so "$WORK"/turnip/new/*.so
+      - if: steps.turnip.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.WORK }}/turnip
+          key: ${{ steps.turnip.outputs.cache-primary-key }}
+      - name: Kept libraries (OpenSSL, SDL, zstd, shaderc, libadrenotools) and their sources
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.WORK }}/deps/download
+            ${{ env.WORK }}/deps/source
+            ${{ env.WORK }}/deps/arm64-v8a/prefix
+          key: android-deps-arm64-v8a-ndk${{ env.NDK_VERSION }}-${{ hashFiles('tools/android/build.sh', 'tools/android/sysroot.sh') }}
+      - name: The app's native part with the kit (tools/android/build.sh)
+        env:
+          PYTHON: ${{ steps.python313.outputs.python-path }}
+        run: |
+          PYTHON_OUT=$WORK/python-out KIT=1 LAUNCHER=1 tools/android/build.sh arm64-v8a "$WORK/deps" "$WORK/build-arm64-v8a"
+      - name: The kit completed (tools/android/sysroot.sh), and the phone's build tools beside it
+        run: |
+          stage=$WORK/stage-arm64-v8a
+          rm -rf "$stage" && mkdir -p "$stage/tools"
+          cp -a "$WORK/build-arm64-v8a/launcher/kit" "$stage/kit"
+          tools/android/sysroot.sh arm64-v8a "$stage/kit" "$WORK/toolchain-out" "$WORK/deps"
+          cp "$WORK/toolchain-out/libclang-ld-lld.so" "$WORK"/build-arm64-v8a/launcher/kit-tools/*.so "$stage/tools/"
+      - if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.WORK }}/deps/download
+            ${{ env.WORK }}/deps/source
+            ${{ env.WORK }}/deps/arm64-v8a/prefix
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - name: The pack maker as the app holds it, on emulated ARM processors (tests/packmaker/run.sh)
+        env:
+          PYTHON: ${{ steps.python313.outputs.python-path }}
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends libzstd-dev > /dev/null
+          sudo apt-get install -y -qq --no-install-recommends qemu-user > /dev/null
+          file -L "$(command -v qemu-aarch64)" | cut -c1-200
+          "$PYTHON" -m pip install --quiet --break-system-packages numpy==2.5.5 || "$PYTHON" -m pip install --quiet numpy==2.5.5
+          tests/black_line_test.sh
+          tests/packmaker/run.sh "$WORK/build-arm64-v8a/libttt2-packmaker-app.so"
+      - name: The APK (tools/android/apk.sh)
+        # (Signed with the fork's own key when the repository has it as secrets, so a new build installs over the
+        # last one and keeps the built game; else with a throwaway key made in this run.)
+        env:
+          CATONIX_PRIVATE_ICON_WEBP_B64: ${{ vars.CATONIX_PRIVATE_ICON_WEBP_B64 }}
+          KEYSTORE_B64: ${{ secrets.CATONIX_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.CATONIX_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.CATONIX_KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
+            umask 077
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/catonix.p12"
+            printf '%s' "$KEYSTORE_PASSWORD" > "$RUNNER_TEMP/catonix.pass"
+            export APK_KEYSTORE=$RUNNER_TEMP/catonix.p12 APK_KEYSTORE_PASS_FILE=$RUNNER_TEMP/catonix.pass APK_KEY_ALIAS=$KEY_ALIAS
+            echo "Signing with the fork's own key"
+          else
+            echo "::warning::No CATONIX_KEYSTORE_* secrets: signed with a throwaway key (uninstall the last build first)"
+          fi
+          PYTHON_OUT=$WORK/python-out TURNIP=$WORK/turnip tools/android/apk.sh "$WORK/deps" "$WORK/apk" \
+            "arm64-v8a=$WORK/build-arm64-v8a,$WORK/stage-arm64-v8a"
+          rm -f "$WORK/apk/debug.keystore" "$RUNNER_TEMP/catonix.p12" "$RUNNER_TEMP/catonix.pass"
+      - name: The APK's checks (tools/android/check_apk.py)
+        # (signature v2+, no v1; package, versionCode = the commits, SDK levels; exactly the libraries and the kit, no
+        # game; zipalign; every library's LOAD segments aligned for 16 KB pages; size)
+        run: python3 tools/android/check_apk.py "$WORK/apk/golden-fist-launcher-debug.apk" --abi arm64-v8a --kit --turnip --packmaker
+      - name: The APK, for testers and the release
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: GoldenFistCATONIX-apk
+          path: ${{ env.WORK }}/apk/golden-fist-launcher-debug.apk
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+      # (The account's artifact storage may be full: the APK is then kept for the draft job below.)
+      - name: The APK, handed to the draft job
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.WORK }}/apk/golden-fist-launcher-debug.apk
+          key: catonix-apk-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: The CATONIX test fighter (placeholder files only, no game's data)
+        run: python3 tools/android/make_test_fighter.py "$WORK/catonix-test.fighters"
+      - name: The test fighter, for the import test on a phone
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: catonix-test-fighter
+          path: ${{ env.WORK }}/catonix-test.fighters
+          if-no-files-found: error
+
+  draft:
+    # A test build as an unpublished draft release (only who may write to the repository sees it), when started by
+    # hand on a branch. In a job of its own: the build never holds a token that can write.
+    name: The test APK as a draft release (not published)
+    needs: android-apk
+    if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/cache/restore@v6
+        with:
+          path: /home/runner/android-work/apk/golden-fist-launcher-debug.apk
+          key: catonix-apk-${{ github.run_id }}-${{ github.run_attempt }}
+          # (This job run again alone: the APK is the first attempt's.)
+          restore-keys: catonix-apk-${{ github.run_id }}-
+          fail-on-cache-miss: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp /home/runner/android-work/apk/golden-fist-launcher-debug.apk TekkenTag2_CATONIX_test.apk
+          sha256sum TekkenTag2_CATONIX_test.apk
+          # (No --target: GitHub refused it, HTTP 403, for a commit whose workflow file no branch had any more, that is
+          # where the branch got a change of it while the build ran: runs 51409780478 and 51411680558.)
+          gh release create "test-$GITHUB_RUN_ID" TekkenTag2_CATONIX_test.apk -R "$GITHUB_REPOSITORY" --draft --prerelease \
+            --title "Test build, not published (run $GITHUB_RUN_ID)" --notes "For testing only. Commit $GITHUB_SHA."

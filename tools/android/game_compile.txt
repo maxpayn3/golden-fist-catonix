@@ -1,0 +1,4 @@
+# (CATONIX) What the phones have compiled the game's code with, by ABI (tools/android/kit_id.py's third line).
+# check_apk.py fails for an APK with another: its update would compile all of the game again, one to two hours on every
+# phone. Change a line only when that is meant (the recompiler, clang, the sysroot or cafe/ppc_ops.h changed).
+arm64-v8a 98faf9d7d4c14f5a

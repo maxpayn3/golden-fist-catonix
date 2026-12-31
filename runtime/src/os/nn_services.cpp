@@ -1,0 +1,205 @@
+// System services the title queries during start-up: background daemons
+// (nn_ndm), network connection (nn_ac), user account (nn_act), friends
+// (nn_fp) and network time (nn_acp). The port is an offline console with a
+// single local user: network functions report "no connection" and the
+// account is a non-network account, both states every title must handle.
+
+#include "kernel.h"
+#include "host/local_time.h"
+#include "os/nex_server.h"
+
+#include "cafe/export.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+
+namespace cafe::os {
+namespace {
+
+using Result = uint32_t; // nn::Result: bits 29-31 level, 20-28 module
+
+constexpr Result kSuccess = 0;
+// Level "status" (non-fatal failure) in the given module.
+constexpr Result failure(uint32_t module, uint32_t description) {
+    return (5u << 29) | (module << 20) | description;
+}
+constexpr uint32_t kModuleAc = 0x0C;
+constexpr uint32_t kModuleAct = 0x07;
+constexpr uint32_t kModuleFp = 0x0B;
+constexpr uint32_t kModuleAcp = 0x0E;
+constexpr Result kNotConnected = failure(kModuleAc, 0x2580); // no network configured
+constexpr Result kNoNetworkAccount = failure(kModuleAct, 0x1100);
+constexpr Result kFpOffline = failure(kModuleFp, 0x300);
+constexpr Result kNoNetworkTime = failure(kModuleAcp, 0x100);
+
+// ---------------------------------------------------------------- nn_ndm
+Result ndm_ok() { return kSuccess; }
+Result ndm_daemons(uint32_t) { return kSuccess; }
+Result ndm_home_button(int32_t) { return kSuccess; }
+
+// ----------------------------------------------------------------- nn_ac
+constexpr uint32_t kStatusFailed = 0xFFFFFFFF;
+Result ac_ok() { return kSuccess; }
+// (CATONIX) Online (TTT2_ONLINE=1): connected, at this phone's address on the app's virtual network (network.cpp).
+constexpr uint32_t kStatusOk = 0;
+Result ac_connect_async() { return online::enabled() ? kSuccess : kNotConnected; }
+Result ac_get_status(be<uint32_t>* status) {
+    if (status) *status = online::enabled() ? kStatusOk : kStatusFailed;
+    return kSuccess;
+}
+Result ac_is_application_connected(uint8_t* connected) {
+    if (connected) *connected = online::enabled() ? 1 : 0;
+    return kSuccess;
+}
+Result ac_get_address(be<uint32_t>* address) {
+    if (!online::enabled()) {
+        if (address) *address = 0;
+        return kNotConnected;
+    }
+    if (address) *address = online::local_address();
+    return kSuccess;
+}
+Result ac_get_subnet(be<uint32_t>* subnet) {
+    if (!online::enabled()) {
+        if (subnet) *subnet = 0;
+        return kNotConnected;
+    }
+    if (subnet) *subnet = 0xFFFF0000u;
+    return kSuccess;
+}
+Result ac_get_last_error_code(be<uint32_t>* code) {
+    if (code) *code = 0;
+    return kSuccess;
+}
+
+// ---------------------------------------------------------------- nn_act
+constexpr uint8_t kSlot = 1;
+constexpr uint32_t kPersistentId = 0x80000001;
+Result act_ok() { return kSuccess; }
+uint8_t act_slot() { return kSlot; }
+uint8_t act_num_accounts() { return 1; }
+bool act_network_account() { return online::enabled(); }
+uint32_t act_persistent_id() { return kPersistentId; }
+uint32_t act_principal_id() { return online::enabled() ? online::principal_id() : 0; }
+Result act_principal_id_ex(be<uint32_t>* id, uint8_t) {
+    if (!online::enabled()) {
+        if (id) *id = 0;
+        return kNoNetworkAccount;
+    }
+    if (id) *id = online::principal_id();
+    return kSuccess;
+}
+Result act_account_id(char* out) {
+    // (The account's name: what the game calls this player online, on both phones. At most 16 letters.)
+    const std::string name = online::enabled() ? online::player_name() : "TTT2Player";
+    if (out) std::strcpy(out, name.c_str());
+    return kSuccess;
+}
+Result act_country(char* out) {
+    if (out) std::strcpy(out, "GB");
+    return kSuccess;
+}
+// Offset of local time from UTC in microseconds.
+int64_t act_utc_offset() {
+    const time_t now = std::time(nullptr);
+    return host::utc_offset_seconds(now) * 1000000;
+}
+Result act_parental_slot(uint8_t* out, uint8_t) {
+    if (out) *out = kSlot;
+    return kSuccess;
+}
+Result act_nfs_password(char*, uint8_t) { return kNoNetworkAccount; }
+Result act_host_servers(uint32_t, uint32_t, uint32_t, uint8_t) { return kNoNetworkAccount; }
+// ACTNexAuthenticationResult: token (0x201 bytes), nex password at +0x204 (0x41), host at +0x248 (16), port at
+// +0x258 (16-bit big-endian); 0x25C bytes in all. Online: the app's own server (nex_server.h).
+Result act_nex_token(uint32_t result, uint32_t game_server) {
+    if (!online::enabled()) return kNoNetworkAccount;
+    if (result) {
+        uint8_t* r = guest<uint8_t>(result);
+        std::memset(r, 0, 0x25C);
+        std::snprintf(reinterpret_cast<char*>(r), 0x201, "catonix-%u", online::principal_id());
+        std::snprintf(reinterpret_cast<char*>(r + 0x204), 0x41, "%s", online::nex_password().c_str());
+        const uint32_t a = online::kServerAddress;
+        std::snprintf(reinterpret_cast<char*>(r + 0x248), 0x10, "%u.%u.%u.%u", a >> 24, (a >> 16) & 0xFF,
+                      (a >> 8) & 0xFF, a & 0xFF);
+        r[0x258] = static_cast<uint8_t>(online::kAuthPort >> 8);
+        r[0x259] = static_cast<uint8_t>(online::kAuthPort);
+    }
+    online::log("act: NEX token for game server 0x%08X, player %u", game_server, online::principal_id());
+    return kSuccess;
+}
+// Error codes shown to the user look like 102-xxxx for nn_act.
+uint32_t act_error_code(be<uint32_t>* result) { return 1020000 + ((result ? uint32_t{*result} : 0) & 0xFFFF); }
+
+// ----------------------------------------------------------------- nn_fp
+Result fp_ok() { return kSuccess; }
+bool fp_is_initialized() { return true; }
+Result fp_add_recent_play(uint32_t, uint32_t) { return kSuccess; }
+Result fp_register_account_async(uint32_t, uint32_t) {
+    if (online::enabled()) online::log("fp: RegisterAccountAsync (not answered: friends are not online)");
+    return kFpOffline;
+}
+uint32_t fp_result_to_error_code(uint32_t result) { return 1210000 + (result & 0xFFFF); }
+
+// ---------------------------------------------------------------- nn_acp
+// Network time is kept in timer ticks, like OSTime.
+Result ACPConvertNetworkTimeToOSCalendarTime(int64_t time, GuestAddress calendar) {
+    ticks_to_calendar_time(time, calendar.value);
+    return 0;
+}
+
+Result ACPGetNetworkTime(be<int64_t>* time, be<uint32_t>* unknown) {
+    if (time) *time = 0;
+    if (unknown) *unknown = 0;
+    return kNoNetworkTime;
+}
+
+} // namespace
+
+CAFE_EXPORT(nn_ndm, Initialize__Q2_2nn3ndmFv, ndm_ok);
+CAFE_EXPORT(nn_ndm, Finalize__Q2_2nn3ndmFv, ndm_ok);
+CAFE_EXPORT(nn_ndm, SuspendDaemons__Q2_2nn3ndmFUi, ndm_daemons);
+CAFE_EXPORT(nn_ndm, ResumeDaemons__Q2_2nn3ndmFUi, ndm_daemons);
+CAFE_EXPORT(nn_ndm, EnableHomeButtonMenuAndBgProcess__Q2_2nn3ndmFi, ndm_home_button);
+
+CAFE_EXPORT(nn_ac, Initialize__Q2_2nn2acFv, ac_ok);
+CAFE_EXPORT(nn_ac, Finalize__Q2_2nn2acFv, ac_ok);
+CAFE_EXPORT(nn_ac, Close__Q2_2nn2acFv, ac_ok);
+CAFE_EXPORT(nn_ac, ConnectAsync__Q2_2nn2acFv, ac_connect_async);
+CAFE_EXPORT(nn_ac, GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status, ac_get_status);
+CAFE_EXPORT(nn_ac, IsApplicationConnected__Q2_2nn2acFPb, ac_is_application_connected);
+CAFE_EXPORT(nn_ac, GetAssignedAddress__Q2_2nn2acFPUl, ac_get_address);
+CAFE_EXPORT(nn_ac, GetAssignedSubnet__Q2_2nn2acFPUl, ac_get_subnet);
+CAFE_EXPORT(nn_ac, GetLastErrorCode__Q2_2nn2acFPUi, ac_get_last_error_code);
+
+CAFE_EXPORT(nn_act, Initialize__Q2_2nn3actFv, act_ok);
+CAFE_EXPORT(nn_act, Finalize__Q2_2nn3actFv, act_ok);
+CAFE_EXPORT(nn_act, GetSlotNo__Q2_2nn3actFv, act_slot);
+CAFE_EXPORT(nn_act, GetNumOfAccounts__Q2_2nn3actFv, act_num_accounts);
+CAFE_EXPORT(nn_act, IsNetworkAccount__Q2_2nn3actFv, act_network_account);
+CAFE_EXPORT(nn_act, HasNfsAccount__Q2_2nn3actFv, act_network_account);
+CAFE_EXPORT(nn_act, GetPersistentId__Q2_2nn3actFv, act_persistent_id);
+CAFE_EXPORT(nn_act, GetPrincipalId__Q2_2nn3actFv, act_principal_id);
+CAFE_EXPORT(nn_act, GetPrincipalIdEx__Q2_2nn3actFPUiUc, act_principal_id_ex);
+CAFE_EXPORT(nn_act, GetAccountId__Q2_2nn3actFPc, act_account_id);
+CAFE_EXPORT(nn_act, GetCountry__Q2_2nn3actFPc, act_country);
+CAFE_EXPORT(nn_act, GetUtcOffset__Q2_2nn3actFv, act_utc_offset);
+CAFE_EXPORT(nn_act, GetParentalControlSlotNoEx__Q2_2nn3actFPUcUc, act_parental_slot);
+CAFE_EXPORT(nn_act, GetNfsPasswordEx__Q2_2nn3actFPcUc, act_nfs_password);
+CAFE_EXPORT(nn_act, GetHostServerSettings__Q2_2nn3actFP11ACTNnasTypeP10ACTNfsTypePUcUc, act_host_servers);
+CAFE_EXPORT(nn_act, AcquireNexServiceToken__Q2_2nn3actFP26ACTNexAuthenticationResultUi, act_nex_token);
+CAFE_EXPORT(nn_act, GetErrorCode__Q2_2nn3actFRCQ2_2nn6Result, act_error_code);
+
+CAFE_EXPORT(nn_fp, Initialize__Q2_2nn2fpFv, fp_ok);
+CAFE_EXPORT(nn_fp, Finalize__Q2_2nn2fpFv, fp_ok);
+CAFE_EXPORT(nn_fp, IsInitialized__Q2_2nn2fpFv, fp_is_initialized);
+CAFE_EXPORT(nn_fp, AddRecentPlayRecord__Q2_2nn2fpFPCQ3_2nn2fp16RecentPlayRecordUi, fp_add_recent_play);
+CAFE_EXPORT(nn_fp, RegisterAccountAsync__Q2_2nn2fpFPFQ2_2nn6ResultPv_vPv, fp_register_account_async);
+CAFE_EXPORT(nn_fp, ResultToErrorCode__Q2_2nn2fpFQ2_2nn6Result, fp_result_to_error_code);
+
+CAFE_EXPORT(nn_acp, ACPGetNetworkTime, ACPGetNetworkTime);
+CAFE_EXPORT(nn_acp, ACPConvertNetworkTimeToOSCalendarTime, ACPConvertNetworkTimeToOSCalendarTime);
+
+} // namespace cafe::os

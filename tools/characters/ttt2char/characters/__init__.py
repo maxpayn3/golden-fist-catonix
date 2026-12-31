@@ -1,0 +1,45 @@
+"""What to take for each fighter: a module per fighter (asset paths, names and rules, no data), named in CHARACTERS.
+They import nothing, so that the launcher's questions (launcher.py) need no numpy.
+
+A fighter comes from Tekken 7 (TEKKEN7_ID, TEKKEN7_CODE, TEKKEN7), from Tekken 8 (TEKKEN8_ID, TEKKEN8_CODE,
+TEKKEN8) or from Tekken 3 on the PlayStation (TEKKEN3_CODE, MOVESET['fid']: read from the player's own disc image,
+tekken3/): game_of() tells which game's files the importer reads it from (source.py). One is the project's own (OWN:
+CATONIX the cat, own/): no other game is needed."""
+import importlib
+
+from .. import InputError
+
+CHARACTERS = ('kazumi', 'chloe', 'eliza', 'claudio', 'akuma', 'gigas', 'josie', 'katarina', 'master_raven', 'shaheen',
+              'fahkumram', 'leroy', 'lidia', 'kunimitsu2', 'negan', 'geese', 'noctis', 'reina', 'azucena', 'miary_zo', 'victor', 'clive',
+              'azazel', 'gon', 'angel_jin', 'gun_jack', 'julia', 'catonix', 'cj', 'kratos')
+GAMES = {'tekken7': 'Tekken 7', 'tekken8': 'Tekken 8', 'tekken3': 'Tekken 3',
+         'catonix': 'CATONIX', 'guests': 'Other games'}  # (the players' names of the games)
+
+
+def definition(name):
+    if name not in CHARACTERS:
+        raise InputError('no fighter "%s" to import; the importer knows: %s' % (name, ', '.join(CHARACTERS)))
+    return importlib.import_module('.' + name, __name__)
+
+
+def game_of(d):
+    """'guests' for one from another game the player picks the files of (GUEST: guests/importer.py);
+    'tekken8' for a fighter from Tekken 8 (its definition names its TEKKEN8_CODE), 'tekken3' for one from Tekken 3
+    (its TEKKEN3_CODE), 'catonix' for the project's own (OWN), else 'tekken7'."""
+    if isinstance(getattr(d, 'OWN', None), str):
+        return 'catonix'
+    if isinstance(getattr(d, 'GUEST', None), str):
+        return 'guests'
+    if isinstance(getattr(d, 'TEKKEN8_CODE', None), str):
+        return 'tekken8'
+    return 'tekken3' if isinstance(getattr(d, 'TEKKEN3_CODE', None), str) else 'tekken7'
+
+
+def tekken8_parts(d):
+    """[(roster id, code)] of the Tekken 8 fighters whose movesets fighter d is made of, each saved whole: its own,
+    then its TEKKEN8_BASE's (a fighter built on another's moveset: tekken8/merge.py)."""
+    parts = [(d.TEKKEN8_ID, d.TEKKEN8_CODE)]
+    base = getattr(d, 'TEKKEN8_BASE', None)
+    if base:
+        parts.append((base['id'], base['code']))
+    return parts

@@ -1,0 +1,111 @@
+#pragma once
+
+// The GPU side of the port. A command processor thread executes the PM4
+// command buffers GX2 submits, in order, against a Latte register file and
+// hands draws, clears, copies and scan-outs to a rendering backend. A
+// display clock flips finished frames at the TV refresh rate.
+//
+// Addresses in command buffers are guest (effective) addresses: the title
+// never translates them itself, so the runtime has no physical address map.
+
+#include <cstdint>
+
+namespace cafe::gpu {
+
+// Starts the command processor and the display clock. Idempotent.
+void start();
+
+// ------------------------------------------------------------- submission
+// Queues `words` PM4 dwords at guest address `buffer` (big-endian, as GX2
+// writes them). Returns the timestamp that retires once the GPU has
+// executed them. Timestamps start at 1 and increase by one per submission.
+uint64_t submit(uint32_t buffer, uint32_t words);
+uint64_t last_submitted_timestamp();
+uint64_t retired_timestamp();
+// Blocks the calling guest thread until `timestamp` has retired. Returns
+// false if `timeout_ns` passed first.
+bool wait_timestamp(uint64_t timestamp, uint64_t timeout_ns);
+
+// (CATONIX) Whether the renderer has been at a single draw for more than three
+// frames: the driver is compiling its shaders, which the console never had to.
+// The title counts vertical blanks while it waits for its GPU and gives up
+// ("GX2PrintGPUStatus", an assertion) after some ten seconds of them; so none
+// are given it meanwhile (display.cpp), and no wait for the GPU times out.
+bool renderer_held_up();
+
+// The CPU wrote guest memory the GPU may hold a copy of (textures, shaders):
+// GX2Invalidate with the CPU flag and DMA engine transfers. Takes effect
+// before the next submission executes. Any thread.
+void cpu_wrote(uint32_t address, uint32_t size);
+
+// (CATONIX) A flush of the processor's cache (DCFlushRange), told to the
+// renderer like cpu_wrote where it asked for that: when the GPU reads copies
+// of guest memory (vulkan/mirror.h), a flush says what to copy again.
+void cpu_flushed(uint32_t address, uint32_t size);
+void note_cpu_flushes(bool wanted);
+
+// Render targets the title reads with the CPU, beyond those the backend
+// copies to guest memory by itself (small ones at the title's size, as the
+// stage's exposure): while `bytes` is above 0, colour targets at the
+// title's size of up to that many bytes are copied to guest memory after
+// the GPU writes them too (title/paint.cpp, while CUSTOMIZE > PAINT is
+// open). Any thread.
+void set_cpu_read_targets(uint32_t bytes);
+uint32_t cpu_read_targets();
+
+// The Wii U GamePad's own picture (its touch-screen panels in a fight, at
+// the select screens and in CUSTOMIZE's menus) is not drawn: nothing shows
+// it. Where the GamePad shows the TV's picture (the main menus, CUSTOMIZE >
+// PAINT) that picture is the TV's anyway. set_gamepad_view(true) draws it all the same (title/paint.cpp
+// while PAINT is open, where the title takes the touches; TTT2_GAMEPAD_VIEW=1
+// always, for captures of it). Any thread.
+void set_gamepad_view(bool wanted);
+bool gamepad_view();
+
+// The shape of the picture the renderer draws, width over height: 16:9, or
+// the screen's when display.ini's `picture` fills a screen that is not
+// 16:9 (the title's camera is then widened to it: title/wide_view.cpp).
+// Set by the renderer, read on any thread.
+void set_picture_aspect(float aspect);
+float picture_aspect();
+
+// The clock the command processor samples for GPU timestamps, in CPU timer
+// ticks (so GX2GPUTimeToCPUTime is the identity).
+uint64_t clock();
+
+// ---------------------------------------------------------------- display
+struct SwapStatus {
+    uint32_t swaps;      // swaps the CPU requested
+    uint32_t flips;      // frames the display has shown
+    uint64_t last_flip;  // system time of the last flip
+    uint64_t last_vsync; // system time of the last vertical blank
+};
+SwapStatus swap_status();
+void note_swap_requested();
+// The battle frame (os::fight_frame) the title had run when it asked for the
+// swap the command processor carries out now (tests: TTT2_CAPTURE_FIGHT).
+void set_shown_fight_frame(uint32_t frame);
+uint32_t shown_fight_frame();
+// Called by the command processor when a swap command executes: the frame
+// is complete and waits for the next vertical blank (or flips now with a
+// swap interval of 0).
+void frame_ready();
+void wait_for_vsync();
+void wait_for_flip();
+// Vertical blanks from the host display (the presentation thread, when the
+// display refreshes at a multiple of 60 Hz): the title's frames then keep
+// step with the display's refreshes. `count` blanks passed since the last
+// call (more than one after a stall). The display's own 59.94 Hz timer
+// stands in whenever these stop for two frames; blanks it gave meanwhile
+// count against the following calls' (up to four).
+void host_vsync(uint32_t count = 1);
+// The host's blanks restart without reporting the time they were missing
+// (counted anew): the timer's blanks meanwhile stand.
+void forget_timer_vsyncs();
+// The host's blanks stop (presentation no longer follows the display): the
+// timer stands in from its next period.
+void host_vsync_stopped();
+void set_swap_interval(uint32_t interval);
+uint32_t swap_interval();
+
+} // namespace cafe::gpu

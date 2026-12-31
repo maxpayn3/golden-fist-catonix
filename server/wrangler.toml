@@ -1,0 +1,19 @@
+# CATONIX Online: the ttt2-online Worker (Tekken 6 and Tekken Tag Tournament 2 Wii U).
+# Deployed by .github/workflows/catonix-server.yml (by hand, from the Actions tab). The Durable Object classes Hub and
+# T6Room already exist on Cloudflare, so no migration is listed; the Worker's variables there are kept.
+name = "ttt2-online"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+# (Every app from before the move to online.catonix.in, and the Tekken 6 port, still use the workers.dev address: kept on.)
+workers_dev = true
+# (CATONIX) The address the apps use from the guests' build on: a custom domain of the catonix.in zone, on this Worker.
+routes = [{ pattern = "online.catonix.in", custom_domain = true }]
+keep_vars = true
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+
+[[durable_objects.bindings]]
+name = "T6ROOM"
+class_name = "T6Room"
