@@ -133,6 +133,10 @@ def main():
     if o.version_code is None:
         code, count = sh("git", "-C", str(ROOT), "rev-list", "--count", "HEAD")
         o.version_code = int(count) if code == 0 else 1
+        # (CATONIX: a copy of the code started anew adds the count it started from: apk.sh, android/version_code_base)
+        base = ROOT / "android" / "version_code_base"
+        if base.is_file():
+            o.version_code += int("".join(ch for ch in base.read_text() if ch.isdigit()) or 0)
     version = re.search(r"^set\(TTT2_LAUNCHER_VERSION ([0-9.]+)\)$",
                         (ROOT / "launcher/builder/CMakeLists.txt").read_text(), re.MULTILINE)[1]
     check(field(r"^package: name='([^']*)'") == PACKAGE, "package %s (%s)" % (PACKAGE, field(r"^package: name='([^']*)'")))
