@@ -351,6 +351,7 @@ std::optional<bool> display_switch(const display::Settings& s, std::string_view 
     if (id == "precompile-shaders") return s.precompile_shaders;
     if (id == "show-fps") return s.show_fps;
     if (id == "keep-speed") return s.keep_speed;
+    if (id == "frame-skip") return s.frame_skip;
     return std::nullopt;
 }
 
@@ -370,6 +371,8 @@ bool DisplayController::set(std::string_view id, int value) {
         wanted.show_fps = value != 0;
     else if (id == "keep-speed")
         wanted.keep_speed = value != 0;
+    else if (id == "frame-skip")
+        wanted.frame_skip = value != 0;
     else if (id == "resolution" && value >= 0 && static_cast<size_t>(value) < std::size(display::kResolutions)) {
         wanted.resolution = display::kResolutions[value];
     } else if (id == "picture" && value >= 0 && static_cast<size_t>(value) < std::size(display::kPictures)) {
@@ -405,6 +408,7 @@ std::string display_summary(const display::Settings& s) {
            std::string(display::name_of(s.fighter_detail))
 #if defined(__ANDROID__)
            + ", FPS counter " + (s.show_fps ? "yes" : "no") + ", game speed kept " + (s.keep_speed ? "yes" : "no")
+           + ", frame skip " + (s.frame_skip ? "yes" : "no")
 #endif
         ;
 }
@@ -824,6 +828,14 @@ SettingsView settings_view(const Facts& facts, const SettingsInput& in) {
                                        "when the graphics chip is late, some frames are not drawn. Off: every frame is "
                                        "drawn and the fight plays in slow motion instead."),
                                     s.keep_speed));
+        // (CATONIX) The player's own frame skip: one frame of every 2 never drawn, whatever the graphics chip takes
+        // (gpu/vulkan/renderer.cpp plan_spared_frame); the game's clock is never touched.
+        v.display.push_back(setting("frame-skip", ActionKind::kSwitch, tr("settings.frame_skip", "Frame skip"),
+                                    tr("settings.frame_skip_about",
+                                       "Leaves out one frame of every 2, always: steadier on a slow phone, less "
+                                       "smooth. The fight itself keeps its full speed. Off: frames are left out "
+                                       "only when the graphics chip is late (Keep full game speed)."),
+                                    s.frame_skip));
 #endif
         // (Added fighters draw 2-4 times a stock fighter's vertices; reduced takes off those that can go within
         // 1 mm of their shape: title/fighter_detail.h.)

@@ -671,9 +671,13 @@ void Renderer::plan_spared_frame() {
     static const bool never = std::getenv("TTT2_CAPTURE") != nullptr || std::getenv("TTT2_GPU_BENCH") != nullptr ||
                               std::getenv("TTT2_GPU_AB") != nullptr;
     if (frames_ == 0 && frame_number_ < 2) {
-        keep_speed_on_ = !never && (asked >= 0 ? asked != 0 : host::display::active().keep_speed);
+        // (CATONIX: the player's Frame skip switch spares frames too, so it turns this on.)
+        keep_speed_on_ = !never && (asked >= 0 ? asked != 0
+                                               : host::display::active().keep_speed || host::display::active().frame_skip);
         std::fprintf(stderr, keep_speed_on_ ? "ttt2: GPU: the game's speed is kept: when a frame takes the GPU too long, some are not drawn\n"
                                             : "ttt2: GPU: every frame is drawn, the game slows down when the GPU is late\n");
+        if (keep_speed_on_ && host::display::active().frame_skip)
+            std::fprintf(stderr, "ttt2: GPU: frame skip on: one frame of every 2 is not drawn\n");
     }
     const bool was = ended_spared_ = spared_;
     spared_ = false;
@@ -684,8 +688,10 @@ void Renderer::plan_spared_frame() {
     const bool may = !logging_ && !profiling_ && !profile_wanted_ && !tracing() && cpu_read_targets() == 0 &&
                      tv_target_ != nullptr && tv_target_->steady >= 30 && overlay::current().window == nullptr;
     const bool spare = keep_speed_.frame(now_seconds(), was, may, gpu::swap_interval());
-    // TTT2_KEEP_SPEED=n (tests): every n-th frame spared, whatever they cost.
-    spared_ = asked > 1 ? may && (frame_number_ + 1) % static_cast<uint32_t>(asked) == 0 : spare;
+    // TTT2_KEEP_SPEED=n (tests), or the player's fixed frame skip (display.ini frame_skip = 2 or 3): every n-th frame
+    // spared, whatever they cost. The title runs every frame all the same, so its clock keeps its speed.
+    static const int fixed = asked > 1 ? asked : asked < 0 && host::display::active().frame_skip ? 2 : 0;
+    spared_ = fixed > 1 ? may && (frame_number_ + 1) % static_cast<uint32_t>(fixed) == 0 : spare;
 }
 
 void Renderer::copy_to_scan_buffer(const gx2::ColorBuffer& buffer, uint32_t scan_target) {

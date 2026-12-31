@@ -349,10 +349,10 @@ void test_format() {
         start = end == std::string::npos ? text.size() : end + 1;
     }
     check(!text.empty() && text.back() == '\n', "the text ends with a newline");
-    check(lines.size() == 12, "a header of two lines and ten settings: " + std::to_string(lines.size()) + " lines");
+    check(lines.size() == 13, "a header of two lines and eleven settings: " + std::to_string(lines.size()) + " lines");
     check(display::Settings{}.precompile_shaders, "the launcher prepares shaders before Play unless told not to");
     check(!display::Settings{}.async_shaders, "shaders compile as they are needed unless the player chooses otherwise");
-    if (lines.size() == 12) {
+    if (lines.size() == 13) {
         check(lines[0].starts_with("# ") && lines[1].starts_with("# "), "the header is a comment");
         check(text.find("Tekken Tag Tournament 2") != std::string::npos && text.find("ttt2") == std::string::npos,
               "the header names the game as players know it");
@@ -366,6 +366,8 @@ void test_format() {
         check(lines[9].starts_with("fighter_detail = full  # "), "fighters' detail line: " + lines[9]);
         check(lines[10].starts_with("show_fps = no  # "), "FPS counter line: " + lines[10]);
         check(lines[11].starts_with("keep_speed = yes  # "), "game speed line: " + lines[11]);
+        check(lines[12].starts_with("frame_skip = no  # "), "frame skip line: " + lines[12]);
+        check(display::parse("frame_skip = yes\n").settings.frame_skip, "frame_skip = yes is read");
     }
 
     // Everything the launcher can write is read back as it was meant.
@@ -380,8 +382,9 @@ void test_format() {
                             settings.fighter_detail = detail;
                             settings.show_fps = input_delay; // (CATONIX: both values of these too)
                             settings.keep_speed = !input_delay;
+                            settings.frame_skip = interpolation;
                             const display::Parsed parsed = display::parse(display::format(settings));
-                            check(parsed.settings == settings && parsed.given == 10 && parsed.warnings.empty(),
+                            check(parsed.settings == settings && parsed.given == 11 && parsed.warnings.empty(),
                                   "round trip of " + text_of(settings) + ", picture " +
                                       std::string(display::name_of(picture)) + ", fighters' detail " +
                                       std::string(display::name_of(detail)));

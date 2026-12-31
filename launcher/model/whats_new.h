@@ -26,6 +26,7 @@ inline constexpr NewThing kNewThings[] = {
     {"android:online", "settings", "launcher"},
     // (CATONIX) the guests: CJ and Kratos, from the player's own files
     {"guests", "fighters", ""},
+    {"frame-skip", "settings", "display"},
 };
 
 // news_seen has an item's id once it was opened, "id@page" and "id@section" once only what leads to it was.

@@ -208,12 +208,12 @@ std::pair<int, int> window_size(int desktop_width, int desktop_height, float den
 Parsed parse(std::string_view text) {
     enum Name : size_t {
         kFullscreen, kResolution, kInterpolation, kInputDelay, kAsyncShaders, kPrecompile, kPicture, kFighterDetail,
-        kShowFps, kKeepSpeed, kNames
+        kShowFps, kKeepSpeed, kFrameSkip, kNames
     };
     static constexpr std::array<std::string_view, kNames> kIds{"fullscreen",    "resolution",    "interpolation",
                                                                "input_delay",   "async_shaders", "precompile_shaders",
                                                                "picture",       "fighter_detail", "show_fps",
-                                                               "keep_speed"};
+                                                               "keep_speed",    "frame_skip"};
     Parsed parsed;
     std::array<size_t, kNames> set_on{}; // the line that gave each setting its value
     if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3); // a byte order mark from an editor
@@ -279,6 +279,7 @@ Parsed parse(std::string_view text) {
              : which == kAsyncShaders  ? parsed.settings.async_shaders
              : which == kShowFps       ? parsed.settings.show_fps
              : which == kKeepSpeed     ? parsed.settings.keep_speed
+             : which == kFrameSkip     ? parsed.settings.frame_skip
                                        : parsed.settings.precompile_shaders) = *on;
         }
         // The earlier line is the one left out.
@@ -322,6 +323,8 @@ std::string format(const Settings& settings) {
             "  # yes: the frames shown each second, in the picture's top left corner\n";
     text += std::string("keep_speed = ") + (settings.keep_speed ? "yes" : "no") +
             "  # yes: when the graphics chip is late some frames are not drawn, so the game keeps its speed\n";
+    text += std::string("frame_skip = ") + (settings.frame_skip ? "yes" : "no") +
+            "  # yes: one frame of every 2 is never drawn (steadier on slow phones; the game keeps its speed)\n";
     return text;
 }
 
@@ -373,7 +376,7 @@ Active resolve(const Settings& settings, const char* fullscreen, const char* sca
                const char* picture) {
     Active active{settings.fullscreen, scale_of(settings.resolution), settings.interpolation ? 0u : 60u,
                   settings.input_delay ? std::nullopt : std::optional<uint32_t>(0), settings.async_shaders,
-                  settings.picture == Picture::kFill, settings.show_fps, settings.keep_speed};
+                  settings.picture == Picture::kFill, settings.show_fps, settings.keep_speed, settings.frame_skip};
     // (CATONIX) TTT2_SHOW_FPS=1 or 0 over the file's show_fps.
     if (const char* show = std::getenv("TTT2_SHOW_FPS"); show && *show) {
         active.show_fps = std::string_view(show) != "0";

@@ -35,6 +35,9 @@
 //   keep_speed    = yes | no     (CATONIX) yes: when a frame takes the GPU
 //                                too long some are not drawn, so that the
 //                                game keeps its speed; no: it slows down
+//   frame_skip    = yes | no     (CATONIX) yes: one frame of every 2 is never
+//                                drawn, whatever the GPU takes (the game's
+//                                own speed: its clock runs every frame); no
 //   show_fps      = yes | no     (CATONIX) the frames shown each second in
 //                                the picture's top left corner; no
 //
@@ -102,6 +105,7 @@ struct Settings {
     FighterDetail fighter_detail = kDefaultFighterDetail;
     bool show_fps = false; // (CATONIX) an FPS counter over the picture
     bool keep_speed = true; // (CATONIX) frames left undrawn when the GPU is late (gpu/vulkan/keep_speed.h)
+    bool frame_skip = false; // (CATONIX) one frame of every 2 left undrawn, always (the launcher's Frame skip switch)
     bool operator==(const Settings&) const = default;
 };
 
@@ -187,6 +191,7 @@ struct Active {
     bool fill = true;                        // the picture fills a screen that is not 16:9
     bool show_fps = false;                   // (CATONIX) an FPS counter over the picture (TTT2_SHOW_FPS=1 or 0 wins)
     bool keep_speed = true;                  // (CATONIX) frames left undrawn when the GPU is late (TTT2_KEEP_SPEED wins)
+    bool frame_skip = false;                 // (CATONIX) Settings::frame_skip (TTT2_KEEP_SPEED=n wins)
     bool operator==(const Active&) const = default;
 };
 
